@@ -13,6 +13,7 @@ use zip::ZipArchive;
 enum NumFmtKind {
     Date,
     Time,
+    Duration,
     DateTime,
 }
 
@@ -310,13 +311,15 @@ fn record_num_fmt(e: &BytesStart<'_>, custom_fmts: &mut HashMap<u32, String>) {
 fn classify_num_fmt(id: u32, custom_fmts: &HashMap<u32, String>) -> Option<NumFmtKind> {
     match id {
         14..=17 => return Some(NumFmtKind::Date),
-        18..=21 | 45..=47 => return Some(NumFmtKind::Time),
+        46 => return Some(NumFmtKind::Duration),
+        18..=21 | 45 | 47 => return Some(NumFmtKind::Time),
         22 => return Some(NumFmtKind::DateTime),
         _ => {}
     }
 
     let code = custom_fmts.get(&id)?;
     let mut cleaned = String::new();
+    let mut has_elapsed_bracket = false;
     let mut chars = code.chars().peekable();
     let mut in_quotes = false;
     while let Some(c) = chars.next() {
@@ -333,6 +336,7 @@ fn classify_num_fmt(id: u32, custom_fmts: &HashMap<u32, String>) -> Option<NumFm
                 // Keep elapsed time tokens like [h], [m], [s]; strip colors/locales like [Red], [$-409].
                 if !bracket.is_empty() && bracket.chars().all(|bc| bc == 'h' || bc == 'm' || bc == 's')
                 {
+                    has_elapsed_bracket = true;
                     cleaned.push_str(&bracket);
                 }
             }
@@ -349,6 +353,10 @@ fn classify_num_fmt(id: u32, custom_fmts: &HashMap<u32, String>) -> Option<NumFm
     let has_h = cleaned.contains('h');
     let has_s = cleaned.contains('s');
     let has_m = cleaned.contains('m');
+
+    if has_elapsed_bracket && !has_y && !has_d {
+        return Some(NumFmtKind::Duration);
+    }
 
     let has_time = has_h || has_s;
     let has_date = has_y || has_d || (has_m && !has_time && !cleaned.contains(':'));
@@ -367,15 +375,23 @@ fn format_excel_serial(serial: f64, kind: NumFmtKind, use_date_1904: bool) -> Op
         return None;
     }
 
-    if kind == NumFmtKind::Time {
-        let total_secs = ((serial.fract()) * 86_400.0).round() as u32 % 86_400;
-        let h = total_secs / 3600;
-        let m = (total_secs % 3600) / 60;
-        let s = total_secs % 60;
-        return Some(format!("{h:02}:{m:02}:{s:02}"));
+    match kind {
+        NumFmtKind::Time => {
+            let total_secs = ((serial.fract()) * 86_400.0).round() as u32 % 86_400;
+            let h = total_secs / 3600;
+            let m = (total_secs % 3600) / 60;
+            let s = total_secs % 60;
+            Some(format!("{h:02}:{m:02}:{s:02}"))
+        }
+        NumFmtKind::Duration => {
+            let total_secs = (serial * 86_400.0).round() as i64;
+            let h = total_secs / 3600;
+            let m = (total_secs % 3600) / 60;
+            let s = total_secs % 60;
+            Some(format!("{h}:{m:02}:{s:02}"))
+        }
+        NumFmtKind::Date | NumFmtKind::DateTime => format_excel_serial_date(serial, use_date_1904),
     }
-
-    format_excel_serial_date(serial, use_date_1904)
 }
 
 fn format_excel_serial_date(serial: f64, use_date_1904: bool) -> Option<String> {
@@ -806,6 +822,15 @@ mod tests {
             format_excel_serial(0.75, NumFmtKind::Time, false).as_deref(),
             Some("18:00:00")
         );
+        // Elapsed duration formatting ([h]:mm:ss) does not wrap modulo 24h
+        assert_eq!(
+            format_excel_serial(1.5, NumFmtKind::Duration, false).as_deref(),
+            Some("36:00:00")
+        );
+        assert_eq!(
+            format_excel_serial(0.5, NumFmtKind::Duration, false).as_deref(),
+            Some("12:00:00")
+        );
     }
 
     #[test]
@@ -817,12 +842,121 @@ mod tests {
         custom.insert(167, "[h]:mm:ss".to_string());
         assert_eq!(classify_num_fmt(14, &custom), Some(NumFmtKind::Date));
         assert_eq!(classify_num_fmt(20, &custom), Some(NumFmtKind::Time));
+        assert_eq!(classify_num_fmt(46, &custom), Some(NumFmtKind::Duration));
         assert_eq!(classify_num_fmt(22, &custom), Some(NumFmtKind::DateTime));
         assert_eq!(classify_num_fmt(164, &custom), Some(NumFmtKind::Date));
         assert_eq!(classify_num_fmt(165, &custom), Some(NumFmtKind::Time));
         assert_eq!(classify_num_fmt(166, &custom), Some(NumFmtKind::DateTime));
-        assert_eq!(classify_num_fmt(167, &custom), Some(NumFmtKind::Time));
+        assert_eq!(classify_num_fmt(167, &custom), Some(NumFmtKind::Duration));
         assert_eq!(classify_num_fmt(0, &custom), None);
+    }
+
+    #[test]
+    fn parses_real_multisheet_xlsx_fixture() {
+        use std::io::Write;
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        let mut buf = Vec::new();
+        {
+            let mut zip = ZipWriter::new(Cursor::new(&mut buf));
+            let opts = SimpleFileOptions::default();
+
+            let entries = [
+                (
+                    "xl/workbook.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <workbookPr date1904="1"/>
+  <sheets>
+    <sheet name="Users" sheetId="1" r:id="rId1"/>
+    <sheet name="Summary" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#,
+                ),
+                (
+                    "xl/_rels/workbook.xml.rels",
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="../xl/worksheets/sheet2.xml"/>
+</Relationships>"#,
+                ),
+                (
+                    "xl/sharedStrings.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1">
+  <si><t>Alice</t><rPh sb="0" eb="1"><t>ignored</t></rPh></si>
+</sst>"#,
+                ),
+                (
+                    "xl/styles.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="1">
+    <numFmt numFmtId="164" formatCode="[h]:mm:ss"/>
+  </numFmts>
+  <cellXfs count="4">
+    <xf numFmtId="0"/>
+    <xf numFmtId="14"/>
+    <xf numFmtId="20"/>
+    <xf numFmtId="164"/>
+  </cellXfs>
+</styleSheet>"#,
+                ),
+                (
+                    "xl/worksheets/sheet1.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="s"><v>0</v></c>
+      <c r="B1" s="1"><v>0</v></c>
+      <c r="C1" s="2"><v>0.5</v></c>
+      <c r="D1" s="3"><v>1.5</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#,
+                ),
+                (
+                    "xl/worksheets/sheet2.xml",
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>Total</t></is></c>
+      <c r="B1"><f>COUNTA(Users!A1:A1)</f><v>1</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#,
+                ),
+            ];
+
+            for (name, body) in entries {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(body.as_bytes()).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+
+        let wb = parse_workbook_bytes(&buf).unwrap();
+        assert_eq!(wb.sheets.len(), 2);
+
+        let users = &wb.sheets[0];
+        assert_eq!(users.name, "Users");
+        assert_eq!(users.cell(1, 1).unwrap().value, "Alice");
+        assert_eq!(users.cell(1, 2).unwrap().value, "1904-01-01");
+        assert_eq!(users.cell(1, 3).unwrap().value, "12:00:00");
+        assert_eq!(users.cell(1, 4).unwrap().value, "36:00:00");
+
+        let summary = &wb.sheets[1];
+        assert_eq!(summary.name, "Summary");
+        assert_eq!(summary.cell(1, 1).unwrap().value, "Total");
+        assert_eq!(summary.cell(1, 2).unwrap().value, "1");
+        assert_eq!(
+            summary.cell(1, 2).unwrap().formula.as_deref(),
+            Some("COUNTA(Users!A1:A1)")
+        );
     }
 
     #[test]

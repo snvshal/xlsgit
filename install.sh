@@ -46,7 +46,7 @@ echo "Downloading xlsgit $VERSION ($TARGET)..."
 curl -fsSL "$BASE_URL/$ARCHIVE" -o "$TMP_DIR/$ARCHIVE"
 curl -fsSL "$BASE_URL/SHA256SUMS.txt" -o "$TMP_DIR/SHA256SUMS.txt"
 
-EXPECTED="$(grep "  $ARCHIVE\$" "$TMP_DIR/SHA256SUMS.txt" | awk '{print $1}' | head -n 1)"
+EXPECTED="$(awk -v a="$ARCHIVE" '$2 == a { print $1; exit }' "$TMP_DIR/SHA256SUMS.txt")"
 if [ -z "$EXPECTED" ]; then
   echo "error: no checksum entry found for $ARCHIVE in SHA256SUMS.txt" >&2
   exit 1

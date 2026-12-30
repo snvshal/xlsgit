@@ -15,7 +15,10 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
+
+type DiffResult = (u64, String, Vec<(String, Color)>);
 
 struct AppState {
     file_name: String,
@@ -37,6 +40,8 @@ struct AppState {
     diff_scroll: usize,
     diff_label: String,
     diff_lines: Vec<(String, Color)>,
+    diff_gen: u64,
+    diff_rx: Option<Receiver<DiffResult>>,
     highlight_duration: Duration,
     last_mtime: Option<SystemTime>,
     last_len: u64,
@@ -92,24 +97,34 @@ pub fn run_watch(
         diff_scroll: 0,
         diff_label: String::new(),
         diff_lines: Vec::new(),
+        diff_gen: 0,
+        diff_rx: None,
         highlight_duration: Duration::from_secs(highlight_secs),
         last_mtime: meta.as_ref().and_then(|m| m.modified().ok()),
         last_len: meta.as_ref().map(|m| m.len()).unwrap_or(0),
     };
 
+    struct TerminalGuard;
+    impl Drop for TerminalGuard {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+            let _ = execute!(
+                io::stdout(),
+                LeaveAlternateScreen,
+                ratatui::crossterm::cursor::Show
+            );
+        }
+    }
+
     enable_raw_mode()?;
+    let _guard = TerminalGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let res = run_event_loop(&mut terminal, path, &mut state, Duration::from_millis(interval_ms));
-
-    // Always restore terminal state cleanly.
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    let _ = terminal.show_cursor();
-
+    drop(_guard);
     res
 }
 
@@ -152,6 +167,15 @@ fn run_event_loop(
             && *expires <= now
         {
             state.toast = None;
+        }
+
+        if let Some(rx) = &state.diff_rx
+            && let Ok((gen_id, label, lines)) = rx.try_recv()
+            && gen_id == state.diff_gen
+        {
+            state.diff_label = label;
+            state.diff_lines = lines;
+            state.diff_rx = None;
         }
 
         terminal.draw(|f| draw_ui(f, state))?;
@@ -501,9 +525,34 @@ fn strip_windows_verbatim(p: &Path) -> String {
 
 fn refresh_git_diff(state: &mut AppState) {
     let active_sheet_name = state.workbook.sheets[state.active_sheet].name.clone();
-    state.diff_lines.clear();
+    state.diff_gen = state.diff_gen.wrapping_add(1);
+    let gen_id = state.diff_gen;
+    state.diff_label = format!("Diff: {active_sheet_name} (loading...)");
+    if state.diff_lines.is_empty() {
+        state
+            .diff_lines
+            .push(("Loading diff...".to_string(), Color::DarkGray));
+    }
 
-    let abs_path = std::fs::canonicalize(&state.file_path).unwrap_or_else(|_| state.file_path.clone());
+    let file_path = state.file_path.clone();
+    let file_name = state.file_name.clone();
+    let new_wb = state.workbook.clone();
+    let (tx, rx) = mpsc::channel();
+    state.diff_rx = Some(rx);
+
+    std::thread::spawn(move || {
+        let (label, lines) = compute_git_diff(&file_path, &file_name, &active_sheet_name, &new_wb);
+        let _ = tx.send((gen_id, label, lines));
+    });
+}
+
+fn compute_git_diff(
+    file_path: &Path,
+    file_name: &str,
+    active_sheet_name: &str,
+    new_wb: &Workbook,
+) -> (String, Vec<(String, Color)>) {
+    let abs_path = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
     let parent = abs_path.parent().unwrap_or_else(|| Path::new("."));
 
     let Ok(root_out) = Command::new("git")
@@ -512,19 +561,17 @@ fn refresh_git_diff(state: &mut AppState) {
         .args(["rev-parse", "--show-toplevel"])
         .output()
     else {
-        state.diff_label = format!("Diff: {active_sheet_name}");
-        state
-            .diff_lines
-            .push(("Git is not available on PATH.".to_string(), Color::DarkGray));
-        return;
+        return (
+            format!("Diff: {active_sheet_name}"),
+            vec![("Git is not available on PATH.".to_string(), Color::DarkGray)],
+        );
     };
 
     if !root_out.status.success() {
-        state.diff_label = format!("Diff: {active_sheet_name}");
-        state
-            .diff_lines
-            .push(("Not inside a Git repository.".to_string(), Color::DarkGray));
-        return;
+        return (
+            format!("Diff: {active_sheet_name}"),
+            vec![("Not inside a Git repository.".to_string(), Color::DarkGray)],
+        );
     }
 
     let root_raw = String::from_utf8_lossy(&root_out.stdout).trim().to_string();
@@ -537,7 +584,7 @@ fn refresh_git_diff(state: &mut AppState) {
     {
         file_str[root_str.len()..].trim_start_matches('/').to_string()
     } else {
-        state.file_name.clone()
+        file_name.to_string()
     };
 
     // Prefer committed HEAD; fall back to staged index if repo has no commits yet.
@@ -561,50 +608,50 @@ fn refresh_git_diff(state: &mut AppState) {
     }
 
     let Ok(out) = show_out else {
-        state.diff_label = format!("Diff: {active_sheet_name}");
-        state
-            .diff_lines
-            .push(("Failed to read previous version from Git.".to_string(), Color::DarkGray));
-        return;
+        return (
+            format!("Diff: {active_sheet_name}"),
+            vec![("Failed to read previous version from Git.".to_string(), Color::DarkGray)],
+        );
     };
 
     if !out.status.success() {
-        state.diff_label = format!("Diff: {active_sheet_name}");
-        state
-            .diff_lines
-            .push(("File is not tracked in Git yet (run `git add`).".to_string(), Color::DarkGray));
-        return;
+        return (
+            format!("Diff: {active_sheet_name}"),
+            vec![("File is not tracked in Git yet (run `git add`).".to_string(), Color::DarkGray)],
+        );
     }
 
     let Ok(old_wb) = parse_workbook_bytes(&out.stdout) else {
-        state.diff_label = format!("Diff: {active_sheet_name} vs {source}");
-        state
-            .diff_lines
-            .push(("Could not parse previous workbook from Git.".to_string(), Color::Red));
-        return;
+        return (
+            format!("Diff: {active_sheet_name} vs {source}"),
+            vec![("Could not parse previous workbook from Git.".to_string(), Color::Red)],
+        );
     };
 
-    let all_changes = diff_workbooks(&old_wb, &state.workbook);
+    let all_changes = diff_workbooks(&old_wb, new_wb);
     let sheet_changes: Vec<_> = all_changes
         .into_iter()
         .filter(|c| c.sheet == active_sheet_name)
         .collect();
 
-    state.diff_label = format!("Diff: {active_sheet_name} vs {source}");
-
+    let label = format!("Diff: {active_sheet_name} vs {source}");
     if sheet_changes.is_empty() {
-        state
-            .diff_lines
-            .push((format!("No changes vs {source} on {active_sheet_name}."), Color::DarkGray));
-        return;
+        return (
+            label,
+            vec![(format!("No changes vs {source} on {active_sheet_name}."), Color::DarkGray)],
+        );
     }
 
-    let sheet_prefix = if active_sheet_name.contains(' ') || active_sheet_name.contains('!') {
+    let sheet_prefix = if active_sheet_name.contains(' ')
+        || active_sheet_name.contains('!')
+        || active_sheet_name.contains('\'')
+    {
         format!("'{}'", active_sheet_name.replace('\'', "''"))
     } else {
-        active_sheet_name.clone()
+        active_sheet_name.to_string()
     };
 
+    let mut lines = Vec::new();
     for ch in sheet_changes {
         if !ch.old_value.is_empty() || ch.old_formula.is_some() {
             let f_sfx = match &ch.old_formula {
@@ -612,7 +659,7 @@ fn refresh_git_diff(state: &mut AppState) {
                 Some(_) => " [=<shared>]".to_string(),
                 None => String::new(),
             };
-            state.diff_lines.push((
+            lines.push((
                 format!("- {sheet_prefix}!{}: {}{f_sfx}", ch.reference, ch.old_value),
                 Color::Red,
             ));
@@ -623,12 +670,13 @@ fn refresh_git_diff(state: &mut AppState) {
                 Some(_) => " [=<shared>]".to_string(),
                 None => String::new(),
             };
-            state.diff_lines.push((
+            lines.push((
                 format!("+ {sheet_prefix}!{}: {}{f_sfx}", ch.reference, ch.new_value),
                 Color::Green,
             ));
         }
     }
+    (label, lines)
 }
 
 fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
