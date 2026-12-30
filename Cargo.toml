@@ -1,0 +1,18 @@
+[package]
+name = "xlsgit"
+version = "0.1.0"
+edition = "2024"
+description = "Cell-level Git diffs and live terminal watching for Excel (.xlsx/.xlsm) files"
+repository = "https://github.com/snvshal/xlsgit"
+license = "MIT"
+keywords = ["excel", "xlsx", "git", "diff", "tui"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = "0.4.46"
+clap = { version = "4.6.10", features = ["derive"] }
+quick-xml = "0.43.0"
+ratatui = "0.30.2"
+sha2 = "0.11.3"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }

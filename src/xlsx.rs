@@ -1,0 +1,859 @@
+use anyhow::{Context, Result};
+use chrono::{Duration, NaiveDate};
+use quick_xml::Reader;
+use quick_xml::events::{BytesStart, Event};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use std::fs::OpenOptions;
+use std::io::{Cursor, Read};
+use std::path::Path;
+use zip::ZipArchive;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NumFmtKind {
+    Date,
+    Time,
+    DateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cell {
+    pub col: u32,
+    pub row: u32,
+    pub reference: String,
+    pub value: String,
+    pub formula: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sheet {
+    pub name: String,
+    pub cells: BTreeMap<(u32, u32), Cell>,
+    pub max_row: u32,
+    pub max_col: u32,
+}
+
+impl Sheet {
+    pub fn cell(&self, row: u32, col: u32) -> Option<&Cell> {
+        self.cells.get(&(row, col))
+    }
+
+    pub fn formula_count(&self) -> usize {
+        self.cells.values().filter(|c| c.formula.is_some()).count()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Workbook {
+    pub sheets: Vec<Sheet>,
+    pub hash: String,
+}
+
+/// Reads an Excel file into memory without taking an exclusive lock on Windows.
+pub fn read_file_bytes_non_locking(path: &Path) -> Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+        opts.share_mode(0x0000_0001 | 0x0000_0002 | 0x0000_0004);
+    }
+
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("Failed to open '{}'", path.display()))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read '{}'", path.display()))?;
+    Ok(bytes)
+}
+
+pub fn load_workbook(path: &Path) -> Result<Workbook> {
+    let bytes = read_file_bytes_non_locking(path)?;
+    parse_workbook_bytes(&bytes)
+}
+
+pub fn hash_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+pub fn parse_workbook_bytes(bytes: &[u8]) -> Result<Workbook> {
+    let hash = hash_bytes(bytes);
+    let cursor = Cursor::new(bytes);
+    let mut archive = ZipArchive::new(cursor).context("Not a valid .xlsx/.xlsm ZIP archive")?;
+
+    let shared_strings = match read_zip_text(&mut archive, "xl/sharedStrings.xml")? {
+        Some(xml) => parse_shared_strings(&xml)?,
+        None => Vec::new(),
+    };
+
+    let num_fmt_styles = match read_zip_text(&mut archive, "xl/styles.xml")? {
+        Some(xml) => parse_num_fmt_styles(&xml)?,
+        None => HashMap::new(),
+    };
+
+    let (sheet_refs, use_date_1904) = resolve_workbook_meta(&mut archive)?;
+    let mut sheets = Vec::new();
+
+    for (name, path) in sheet_refs {
+        let Some(xml) = read_zip_text(&mut archive, &path)? else {
+            continue;
+        };
+        let sheet = parse_worksheet(&name, &xml, &shared_strings, &num_fmt_styles, use_date_1904)?;
+        sheets.push(sheet);
+    }
+
+    Ok(Workbook { sheets, hash })
+}
+
+fn read_zip_text(archive: &mut ZipArchive<Cursor<&[u8]>>, entry_path: &str) -> Result<Option<String>> {
+    let normalized = entry_path.trim_start_matches('/').replace('\\', "/");
+
+    let resolved = if archive.by_name(&normalized).is_ok() {
+        Some(normalized)
+    } else {
+        archive
+            .file_names()
+            .filter_map(Result::ok)
+            .find(|n| n.replace('\\', "/").eq_ignore_ascii_case(&normalized))
+            .map(|n| n.into_owned())
+    };
+
+    let Some(name) = resolved else {
+        return Ok(None);
+    };
+
+    let mut entry = archive.by_name(&name)?;
+    let mut text = String::new();
+    entry.read_to_string(&mut text)?;
+    Ok(Some(text))
+}
+
+fn unescape_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            if let Some(ch) = decode_entity(entity) {
+                out.push_str(&ch);
+            } else {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+            rest = &after[semi + 1..];
+        } else {
+            out.push_str(rest);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(entity: &str) -> Option<String> {
+    match entity {
+        "lt" => Some("<".to_string()),
+        "gt" => Some(">".to_string()),
+        "amp" => Some("&".to_string()),
+        "quot" => Some("\"".to_string()),
+        "apos" => Some("'".to_string()),
+        _ if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) => {
+            u32::from_str_radix(hex, 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+        }
+        _ if let Some(dec) = entity.strip_prefix('#') => dec
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string()),
+        _ => None,
+    }
+}
+
+fn attr_value(e: &BytesStart<'_>, local_name: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        if attr.key.local_name().as_ref() == local_name {
+            return Some(unescape_xml_entities(attr.value.as_ref()));
+        }
+    }
+    None
+}
+
+fn parse_shared_strings(xml: &str) -> Result<Vec<String>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut strings = Vec::new();
+    let mut in_si = false;
+    let mut in_rph = false;
+    let mut in_t = false;
+    let mut current = String::new();
+
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "si" => {
+                    in_si = true;
+                    current.clear();
+                }
+                "rPh" if in_si => in_rph = true,
+                "t" if in_si && !in_rph => in_t = true,
+                _ => {}
+            },
+            Event::Text(e) if in_t => {
+                current.push_str(e.as_ref());
+            }
+            Event::CData(e) if in_t => {
+                current.push_str(e.as_ref());
+            }
+            Event::GeneralRef(e) if in_t => {
+                if let Some(decoded) = decode_entity(e.as_ref()) {
+                    current.push_str(&decoded);
+                }
+            }
+            Event::End(e) => match e.local_name().as_ref() {
+                "t" => in_t = false,
+                "rPh" => in_rph = false,
+                "si" => {
+                    in_si = false;
+                    strings.push(std::mem::take(&mut current));
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(strings)
+}
+
+fn parse_num_fmt_styles(xml: &str) -> Result<HashMap<usize, NumFmtKind>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut custom_fmts: HashMap<u32, String> = HashMap::new();
+    let mut xf_styles: HashMap<usize, NumFmtKind> = HashMap::new();
+    let mut in_cell_xfs = false;
+    let mut xf_index = 0usize;
+
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "cellXfs" => {
+                    in_cell_xfs = true;
+                    xf_index = 0;
+                }
+                "xf" if in_cell_xfs => {
+                    if let Some(id_str) = attr_value(&e, "numFmtId")
+                        && let Ok(id) = id_str.parse::<u32>()
+                        && let Some(kind) = classify_num_fmt(id, &custom_fmts)
+                    {
+                        xf_styles.insert(xf_index, kind);
+                    }
+                    xf_index += 1;
+                }
+                "numFmt" => record_num_fmt(&e, &mut custom_fmts),
+                _ => {}
+            },
+            Event::Empty(e) => match e.local_name().as_ref() {
+                "xf" if in_cell_xfs => {
+                    if let Some(id_str) = attr_value(&e, "numFmtId")
+                        && let Ok(id) = id_str.parse::<u32>()
+                        && let Some(kind) = classify_num_fmt(id, &custom_fmts)
+                    {
+                        xf_styles.insert(xf_index, kind);
+                    }
+                    xf_index += 1;
+                }
+                "numFmt" => record_num_fmt(&e, &mut custom_fmts),
+                _ => {}
+            },
+            Event::End(e) => {
+                if e.local_name().as_ref() == "cellXfs" {
+                    in_cell_xfs = false;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(xf_styles)
+}
+
+fn record_num_fmt(e: &BytesStart<'_>, custom_fmts: &mut HashMap<u32, String>) {
+    if let (Some(id_str), Some(code)) = (attr_value(e, "numFmtId"), attr_value(e, "formatCode"))
+        && let Ok(id) = id_str.parse::<u32>()
+    {
+        custom_fmts.insert(id, code);
+    }
+}
+
+fn classify_num_fmt(id: u32, custom_fmts: &HashMap<u32, String>) -> Option<NumFmtKind> {
+    match id {
+        14..=17 => return Some(NumFmtKind::Date),
+        18..=21 | 45..=47 => return Some(NumFmtKind::Time),
+        22 => return Some(NumFmtKind::DateTime),
+        _ => {}
+    }
+
+    let code = custom_fmts.get(&id)?;
+    let mut cleaned = String::new();
+    let mut chars = code.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            '[' if !in_quotes => {
+                let mut bracket = String::new();
+                for bc in chars.by_ref() {
+                    if bc == ']' {
+                        break;
+                    }
+                    bracket.push(bc.to_ascii_lowercase());
+                }
+                // Keep elapsed time tokens like [h], [m], [s]; strip colors/locales like [Red], [$-409].
+                if !bracket.is_empty() && bracket.chars().all(|bc| bc == 'h' || bc == 'm' || bc == 's')
+                {
+                    cleaned.push_str(&bracket);
+                }
+            }
+            '\\' if !in_quotes => {
+                let _ = chars.next();
+            }
+            _ if !in_quotes => cleaned.push(c.to_ascii_lowercase()),
+            _ => {}
+        }
+    }
+
+    let has_y = cleaned.contains('y');
+    let has_d = cleaned.contains('d');
+    let has_h = cleaned.contains('h');
+    let has_s = cleaned.contains('s');
+    let has_m = cleaned.contains('m');
+
+    let has_time = has_h || has_s;
+    let has_date = has_y || has_d || (has_m && !has_time && !cleaned.contains(':'));
+
+    match (has_date, has_time) {
+        (true, true) => Some(NumFmtKind::DateTime),
+        (false, true) => Some(NumFmtKind::Time),
+        (true, false) => Some(NumFmtKind::Date),
+        (false, false) if has_m => Some(NumFmtKind::Time),
+        (false, false) => None,
+    }
+}
+
+fn format_excel_serial(serial: f64, kind: NumFmtKind, use_date_1904: bool) -> Option<String> {
+    if !serial.is_finite() || !(0.0..=2_958_465.0).contains(&serial) {
+        return None;
+    }
+
+    if kind == NumFmtKind::Time {
+        let total_secs = ((serial.fract()) * 86_400.0).round() as u32 % 86_400;
+        let h = total_secs / 3600;
+        let m = (total_secs % 3600) / 60;
+        let s = total_secs % 60;
+        return Some(format!("{h:02}:{m:02}:{s:02}"));
+    }
+
+    format_excel_serial_date(serial, use_date_1904)
+}
+
+fn format_excel_serial_date(serial: f64, use_date_1904: bool) -> Option<String> {
+    let min_serial = if use_date_1904 { 0.0 } else { 1.0 };
+    if !serial.is_finite() || serial < min_serial || serial > 2_958_465.0 {
+        return None;
+    }
+
+    let mut days = serial.floor() as i64;
+    let frac = serial - serial.floor();
+    let total_secs = (frac * 86_400.0).round() as i64;
+    let carry_days = total_secs / 86_400;
+    let secs_of_day = total_secs % 86_400;
+    days += carry_days;
+
+    let date_str = if use_date_1904 {
+        // 1904 epoch (Mac Excel / date1904="1") starts at 1904-01-01.
+        let base = NaiveDate::from_ymd_opt(1904, 1, 1)?;
+        base.checked_add_signed(Duration::days(days))?
+            .format("%Y-%m-%d")
+            .to_string()
+    } else if days == 60 {
+        // Excel's 1900 system preserves the fictitious Lotus 1-2-3 leap day 1900-02-29.
+        "1900-02-29".to_string()
+    } else {
+        // Serials 1..=59 map relative to 1899-12-31 (1 = 1900-01-01, 59 = 1900-02-28).
+        // Serials >= 61 map relative to 1899-12-30 (61 = 1900-03-01).
+        let base = if days < 60 {
+            NaiveDate::from_ymd_opt(1899, 12, 31)?
+        } else {
+            NaiveDate::from_ymd_opt(1899, 12, 30)?
+        };
+        base.checked_add_signed(Duration::days(days))?
+            .format("%Y-%m-%d")
+            .to_string()
+    };
+
+    if frac < 1e-6 {
+        Some(date_str)
+    } else {
+        let h = secs_of_day / 3600;
+        let m = (secs_of_day % 3600) / 60;
+        let s = secs_of_day % 60;
+        Some(format!("{date_str} {h:02}:{m:02}:{s:02}"))
+    }
+}
+
+/// Resolves a relationship target relative to `base_dir`, collapsing `.` and `..` segments.
+fn normalize_zip_path(base_dir: &str, target: &str) -> String {
+    let norm = target.replace('\\', "/");
+    let combined = if norm.starts_with('/') || base_dir.is_empty() {
+        norm
+    } else {
+        format!("{base_dir}/{norm}")
+    };
+
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    stack.join("/")
+}
+
+fn resolve_workbook_meta(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+) -> Result<(Vec<(String, String)>, bool)> {
+    let wb_xml = read_zip_text(archive, "xl/workbook.xml")?;
+    let rels_xml = read_zip_text(archive, "xl/_rels/workbook.xml.rels")?;
+
+    if let (Some(wb_xml), Some(rels_xml)) = (wb_xml, rels_xml) {
+        let rels = parse_rels(&rels_xml)?;
+        let (sheets, use_date_1904) = parse_workbook_meta(&wb_xml)?;
+        let mut resolved = Vec::new();
+        for (name, rid) in sheets {
+            if let Some(target) = rels.get(&rid) {
+                let path = normalize_zip_path("xl", target);
+                resolved.push((name, path));
+            }
+        }
+        if !resolved.is_empty() {
+            return Ok((resolved, use_date_1904));
+        }
+        return Ok((
+            vec![("Sheet1".to_string(), "xl/worksheets/sheet1.xml".to_string())],
+            use_date_1904,
+        ));
+    }
+
+    Ok((
+        vec![("Sheet1".to_string(), "xl/worksheets/sheet1.xml".to_string())],
+        false,
+    ))
+}
+
+fn parse_rels(xml: &str) -> Result<HashMap<String, String>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut map = HashMap::new();
+
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == "Relationship" => {
+                if let (Some(id), Some(target)) = (attr_value(&e, "Id"), attr_value(&e, "Target")) {
+                    map.insert(id, target);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(map)
+}
+
+fn parse_workbook_meta(xml: &str) -> Result<(Vec<(String, String)>, bool)> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut sheets = Vec::new();
+    let mut use_date_1904 = false;
+
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) | Event::Empty(e) => match e.local_name().as_ref() {
+                "workbookPr" => {
+                    if let Some(v) = attr_value(&e, "date1904") {
+                        use_date_1904 = v == "1" || v.eq_ignore_ascii_case("true");
+                    }
+                }
+                "sheet" => {
+                    if let (Some(name), Some(rid)) = (attr_value(&e, "name"), attr_value(&e, "id")) {
+                        sheets.push((name, rid));
+                    }
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok((sheets, use_date_1904))
+}
+
+fn parse_worksheet(
+    name: &str,
+    xml: &str,
+    shared_strings: &[String],
+    num_fmt_styles: &HashMap<usize, NumFmtKind>,
+    use_date_1904: bool,
+) -> Result<Sheet> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+
+    let mut cells: BTreeMap<(u32, u32), Cell> = BTreeMap::new();
+    let mut max_row = 0u32;
+    let mut max_col = 0u32;
+
+    let mut in_cell = false;
+    let mut in_v = false;
+    let mut in_f = false;
+    let mut in_is = false;
+    let mut in_t = false;
+
+    let mut cell_ref = String::new();
+    let mut cell_type = String::new();
+    let mut cell_style: Option<usize> = None;
+    let mut v_buf = String::new();
+    let mut f_buf = String::new();
+    let mut is_buf = String::new();
+    let mut has_formula = false;
+
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "c" => {
+                    in_cell = true;
+                    cell_ref = attr_value(&e, "r").unwrap_or_default().to_ascii_uppercase();
+                    cell_type = attr_value(&e, "t").unwrap_or_default();
+                    cell_style = attr_value(&e, "s").and_then(|s| s.parse::<usize>().ok());
+                    v_buf.clear();
+                    f_buf.clear();
+                    is_buf.clear();
+                    has_formula = false;
+                }
+                "v" if in_cell => in_v = true,
+                "f" if in_cell => {
+                    in_f = true;
+                    has_formula = true;
+                }
+                "is" if in_cell => in_is = true,
+                "t" if in_is => in_t = true,
+                _ => {}
+            },
+            Event::Empty(e) => match e.local_name().as_ref() {
+                "c" => {
+                    // Self-closing empty cell (styling only)
+                    if let Some(r) = attr_value(&e, "r")
+                        && let Some((row, col)) = parse_cell_ref(&r)
+                    {
+                        max_row = max_row.max(row);
+                        max_col = max_col.max(col);
+                    }
+                }
+                "f" if in_cell => {
+                    has_formula = true;
+                }
+                _ => {}
+            },
+            Event::Text(e) => {
+                let s = e.as_ref();
+                if in_v {
+                    v_buf.push_str(s);
+                } else if in_f {
+                    f_buf.push_str(s);
+                } else if in_t {
+                    is_buf.push_str(s);
+                }
+            }
+            Event::CData(e) => {
+                let s = e.as_ref();
+                if in_v {
+                    v_buf.push_str(s);
+                } else if in_f {
+                    f_buf.push_str(s);
+                } else if in_t {
+                    is_buf.push_str(s);
+                }
+            }
+            Event::GeneralRef(e) => {
+                if let Some(decoded) = decode_entity(e.as_ref()) {
+                    if in_v {
+                        v_buf.push_str(&decoded);
+                    } else if in_f {
+                        f_buf.push_str(&decoded);
+                    } else if in_t {
+                        is_buf.push_str(&decoded);
+                    }
+                }
+            }
+            Event::End(e) => match e.local_name().as_ref() {
+                "v" => in_v = false,
+                "f" => in_f = false,
+                "t" => in_t = false,
+                "is" => in_is = false,
+                "c" if in_cell => {
+                    in_cell = false;
+                    if let Some((row, col)) = parse_cell_ref(&cell_ref) {
+                        max_row = max_row.max(row);
+                        max_col = max_col.max(col);
+
+                        let value = match cell_type.as_str() {
+                            "s" => v_buf
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|idx| shared_strings.get(idx))
+                                .cloned()
+                                .unwrap_or_default(),
+                            "inlineStr" => is_buf.clone(),
+                            "b" => match v_buf.trim() {
+                                "1" => "TRUE".to_string(),
+                                "0" => "FALSE".to_string(),
+                                other => other.to_string(),
+                            },
+                            "str" | "e" => v_buf.clone(),
+                            _ => {
+                                if let Some(style_idx) = cell_style
+                                    && let Some(&kind) = num_fmt_styles.get(&style_idx)
+                                    && let Ok(serial) = v_buf.trim().parse::<f64>()
+                                    && let Some(formatted) =
+                                        format_excel_serial(serial, kind, use_date_1904)
+                                {
+                                    formatted
+                                } else {
+                                    v_buf.clone()
+                                }
+                            }
+                        };
+
+                        let formula = if has_formula && !f_buf.trim().is_empty() {
+                            Some(f_buf.trim().to_string())
+                        } else if has_formula {
+                            Some(String::new())
+                        } else {
+                            None
+                        };
+
+                        if !value.is_empty() || formula.is_some() {
+                            cells.insert(
+                                (row, col),
+                                Cell {
+                                    col,
+                                    row,
+                                    reference: cell_ref.clone(),
+                                    value: sanitize_single_line(&value),
+                                    formula,
+                                },
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(Sheet {
+        name: name.to_string(),
+        cells,
+        max_row,
+        max_col,
+    })
+}
+
+fn sanitize_single_line(s: &str) -> String {
+    s.replace(['\r', '\n', '\t'], " ")
+}
+
+pub fn parse_cell_ref(reference: &str) -> Option<(u32, u32)> {
+    let mut col = 0u32;
+    let mut row_start = 0usize;
+    for (idx, b) in reference.bytes().enumerate() {
+        if b.is_ascii_alphabetic() {
+            col = col
+                .checked_mul(26)?
+                .checked_add(u32::from(b.to_ascii_uppercase() - b'A') + 1)?;
+            row_start = idx + 1;
+        } else {
+            break;
+        }
+    }
+    if col == 0 || row_start >= reference.len() {
+        return None;
+    }
+    let row = reference[row_start..].parse::<u32>().ok()?;
+    if row == 0 {
+        return None;
+    }
+    Some((row, col))
+}
+
+pub fn col_to_letters(mut col: u32) -> String {
+    let mut out = String::new();
+    while col > 0 {
+        let rem = ((col - 1) % 26) as u8;
+        out.insert(0, (b'A' + rem) as char);
+        col = (col - 1) / 26;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn col_conversion_roundtrip() {
+        assert_eq!(col_to_letters(1), "A");
+        assert_eq!(col_to_letters(26), "Z");
+        assert_eq!(col_to_letters(27), "AA");
+        assert_eq!(parse_cell_ref("AA12"), Some((12, 27)));
+        assert_eq!(parse_cell_ref("b2"), Some((2, 2)));
+    }
+
+    #[test]
+    fn excel_date_formatting() {
+        // 1900 date system (including pre-March 1900 and fictitious 1900-02-29)
+        assert_eq!(
+            format_excel_serial_date(1.0, false).as_deref(),
+            Some("1900-01-01")
+        );
+        assert_eq!(
+            format_excel_serial_date(59.0, false).as_deref(),
+            Some("1900-02-28")
+        );
+        assert_eq!(
+            format_excel_serial_date(60.0, false).as_deref(),
+            Some("1900-02-29")
+        );
+        assert_eq!(
+            format_excel_serial_date(61.0, false).as_deref(),
+            Some("1900-03-01")
+        );
+        assert_eq!(
+            format_excel_serial_date(45365.0, false).as_deref(),
+            Some("2024-03-14")
+        );
+        // 1904 date system (shifted by 1,462 days)
+        assert_eq!(
+            format_excel_serial_date(0.0, true).as_deref(),
+            Some("1904-01-01")
+        );
+        assert_eq!(
+            format_excel_serial_date(43903.0, true).as_deref(),
+            Some("2024-03-14")
+        );
+        // Midnight rollover when rounding fractional seconds reaches 86,400
+        assert_eq!(
+            format_excel_serial_date(45365.999999, false).as_deref(),
+            Some("2024-03-15 00:00:00")
+        );
+        assert_eq!(
+            format_excel_serial_date(59.999999, false).as_deref(),
+            Some("1900-02-29 00:00:00")
+        );
+        assert_eq!(
+            format_excel_serial_date(60.999999, false).as_deref(),
+            Some("1900-03-01 00:00:00")
+        );
+        // Time-only formatting (including 1900-system serials < 1.0)
+        assert_eq!(
+            format_excel_serial(0.5, NumFmtKind::Time, false).as_deref(),
+            Some("12:00:00")
+        );
+        assert_eq!(
+            format_excel_serial(0.0, NumFmtKind::Time, false).as_deref(),
+            Some("00:00:00")
+        );
+        assert_eq!(
+            format_excel_serial(0.75, NumFmtKind::Time, false).as_deref(),
+            Some("18:00:00")
+        );
+    }
+
+    #[test]
+    fn num_fmt_classification() {
+        let mut custom = HashMap::new();
+        custom.insert(164, "yyyy-mm-dd".to_string());
+        custom.insert(165, "hh:mm:ss".to_string());
+        custom.insert(166, "yyyy-mm-dd hh:mm".to_string());
+        custom.insert(167, "[h]:mm:ss".to_string());
+        assert_eq!(classify_num_fmt(14, &custom), Some(NumFmtKind::Date));
+        assert_eq!(classify_num_fmt(20, &custom), Some(NumFmtKind::Time));
+        assert_eq!(classify_num_fmt(22, &custom), Some(NumFmtKind::DateTime));
+        assert_eq!(classify_num_fmt(164, &custom), Some(NumFmtKind::Date));
+        assert_eq!(classify_num_fmt(165, &custom), Some(NumFmtKind::Time));
+        assert_eq!(classify_num_fmt(166, &custom), Some(NumFmtKind::DateTime));
+        assert_eq!(classify_num_fmt(167, &custom), Some(NumFmtKind::Time));
+        assert_eq!(classify_num_fmt(0, &custom), None);
+    }
+
+    #[test]
+    fn workbook_meta_detects_date1904() {
+        let xml = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><workbookPr date1904="1"/><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let (sheets, is_1904) = parse_workbook_meta(xml).unwrap();
+        assert!(is_1904);
+        assert_eq!(sheets, vec![("Data".to_string(), "rId1".to_string())]);
+    }
+
+    #[test]
+    fn zip_target_path_normalization() {
+        assert_eq!(
+            normalize_zip_path("xl", "worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            normalize_zip_path("xl", "./worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            normalize_zip_path("xl", "../xl/worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            normalize_zip_path("xl", "../worksheets/sheet1.xml"),
+            "worksheets/sheet1.xml"
+        );
+        assert_eq!(
+            normalize_zip_path("xl", "/xl/worksheets/sheet1.xml"),
+            "xl/worksheets/sheet1.xml"
+        );
+    }
+}
