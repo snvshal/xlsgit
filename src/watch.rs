@@ -266,16 +266,54 @@ fn handle_key(code: KeyCode, modifiers: KeyModifiers, state: &mut AppState) {
             }
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            state.cursor_row = (state.cursor_row + row_step).min(max_row);
+            if let Some(m) = sheet.merge_at(state.cursor_row, state.cursor_col) {
+                let target = if row_step == 1 {
+                    m.end_row.saturating_add(1)
+                } else {
+                    m.end_row.saturating_add(row_step)
+                };
+                state.cursor_row = target.min(max_row);
+            } else {
+                state.cursor_row = (state.cursor_row + row_step).min(max_row);
+            }
+            let (ar, ac) = resolve_cursor_target(sheet, state.cursor_row, state.cursor_col);
+            state.cursor_row = ar;
+            state.cursor_col = ac;
         }
         KeyCode::Up | KeyCode::Char('k') => {
-            state.cursor_row = state.cursor_row.saturating_sub(row_step).max(1);
+            if let Some(m) = sheet.merge_at(state.cursor_row, state.cursor_col) {
+                state.cursor_row = m.start_row.saturating_sub(row_step).max(1);
+            } else {
+                state.cursor_row = state.cursor_row.saturating_sub(row_step).max(1);
+            }
+            let (ar, ac) = resolve_cursor_target(sheet, state.cursor_row, state.cursor_col);
+            state.cursor_row = ar;
+            state.cursor_col = ac;
         }
         KeyCode::Right => {
-            state.cursor_col = (state.cursor_col + col_step).min(max_col);
+            if let Some(m) = sheet.merge_at(state.cursor_row, state.cursor_col) {
+                let target = if col_step == 1 {
+                    m.end_col.saturating_add(1)
+                } else {
+                    m.end_col.saturating_add(col_step)
+                };
+                state.cursor_col = target.min(max_col);
+            } else {
+                state.cursor_col = (state.cursor_col + col_step).min(max_col);
+            }
+            let (ar, ac) = resolve_cursor_target(sheet, state.cursor_row, state.cursor_col);
+            state.cursor_row = ar;
+            state.cursor_col = ac;
         }
         KeyCode::Left => {
-            state.cursor_col = state.cursor_col.saturating_sub(col_step).max(1);
+            if let Some(m) = sheet.merge_at(state.cursor_row, state.cursor_col) {
+                state.cursor_col = m.start_col.saturating_sub(col_step).max(1);
+            } else {
+                state.cursor_col = state.cursor_col.saturating_sub(col_step).max(1);
+            }
+            let (ar, ac) = resolve_cursor_target(sheet, state.cursor_row, state.cursor_col);
+            state.cursor_row = ar;
+            state.cursor_col = ac;
         }
         KeyCode::Char('l') | KeyCode::Char('L') => {
             state.show_logs = !state.show_logs;
@@ -312,6 +350,9 @@ fn handle_key(code: KeyCode, modifiers: KeyModifiers, state: &mut AppState) {
                 state.log_scroll = state.log_scroll.saturating_add(5);
             } else {
                 state.cursor_row = (state.cursor_row + 10).min(max_row);
+                let (ar, ac) = resolve_cursor_target(sheet, state.cursor_row, state.cursor_col);
+                state.cursor_row = ar;
+                state.cursor_col = ac;
             }
         }
         KeyCode::PageUp => {
@@ -321,6 +362,9 @@ fn handle_key(code: KeyCode, modifiers: KeyModifiers, state: &mut AppState) {
                 state.log_scroll = state.log_scroll.saturating_sub(5);
             } else {
                 state.cursor_row = state.cursor_row.saturating_sub(10).max(1);
+                let (ar, ac) = resolve_cursor_target(sheet, state.cursor_row, state.cursor_col);
+                state.cursor_row = ar;
+                state.cursor_col = ac;
             }
         }
         KeyCode::Home => {
@@ -330,7 +374,9 @@ fn handle_key(code: KeyCode, modifiers: KeyModifiers, state: &mut AppState) {
             state.scroll_col = 1;
         }
         KeyCode::End => {
-            state.cursor_row = max_row;
+            let (ar, ac) = resolve_cursor_target(sheet, max_row, state.cursor_col);
+            state.cursor_row = ar;
+            state.cursor_col = ac;
         }
         KeyCode::Tab | KeyCode::Char(']') => {
             if state.workbook.sheets.len() > 1 {
@@ -360,7 +406,8 @@ fn handle_key(code: KeyCode, modifiers: KeyModifiers, state: &mut AppState) {
             }
         }
         KeyCode::Char('c') => {
-            let cell_id = format!("{}{}", col_to_letters(state.cursor_col), state.cursor_row);
+            let (tr, tc) = resolve_cursor_target(sheet, state.cursor_row, state.cursor_col);
+            let cell_id = format!("{}{}", col_to_letters(tc), tr);
             let msg = match copy_to_clipboard(&cell_id) {
                 Ok(()) => format!("Copied cell ID: {cell_id}"),
                 Err(e) => format!("Copy failed: {e}"),
@@ -368,9 +415,10 @@ fn handle_key(code: KeyCode, modifiers: KeyModifiers, state: &mut AppState) {
             state.toast = Some((msg, Instant::now() + Duration::from_secs(3)));
         }
         KeyCode::Char('t') => {
-            let cell_id = format!("{}{}", col_to_letters(state.cursor_col), state.cursor_row);
+            let (tr, tc) = resolve_cursor_target(sheet, state.cursor_row, state.cursor_col);
+            let cell_id = format!("{}{}", col_to_letters(tc), tr);
             let text = sheet
-                .cell(state.cursor_row, state.cursor_col)
+                .cell(tr, tc)
                 .map(|c| c.value.clone())
                 .unwrap_or_default();
             let msg = if text.is_empty() {
@@ -431,25 +479,15 @@ fn handle_mouse(mouse: MouseEvent, state: &mut AppState) {
                 return;
             }
 
-            // 2. Click a spreadsheet cell inside the grid
+            // 2. Click a spreadsheet cell inside the grid (including absorbed separators inside merges)
             if rect_contains(state.hit_map.grid_area, mx, my) && my >= state.hit_map.grid_data_y {
                 let row_offset = (my - state.hit_map.grid_data_y) as u32;
                 let clicked_row = state.hit_map.grid_first_row + row_offset;
-                if clicked_row <= state.hit_map.grid_last_row
-                    && let Some(&(_, _, clicked_col)) = state
-                        .hit_map
-                        .grid_cols
-                        .iter()
-                        .find(|&&(x1, x2, _)| mx >= x1 && mx < x2)
-                {
-                    if let Some(m) = state.workbook.sheets[state.active_sheet]
-                        .merge_at(clicked_row, clicked_col)
-                    {
-                        state.cursor_row = m.start_row;
-                        state.cursor_col = m.start_col;
-                    } else {
-                        state.cursor_row = clicked_row;
-                        state.cursor_col = clicked_col;
+                if clicked_row <= state.hit_map.grid_last_row {
+                    let sheet = &state.workbook.sheets[state.active_sheet];
+                    if let Some((r, c)) = hit_test_grid_cell(sheet, &state.hit_map.grid_cols, clicked_row, mx) {
+                        state.cursor_row = r;
+                        state.cursor_col = c;
                     }
                 }
             }
@@ -1050,8 +1088,9 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
     );
 
     // 2. Clean 1-line active cell & formula bar (Excel-style right above the grid)
-    let cur_ref = format!("{}{}", col_to_letters(state.cursor_col), state.cursor_row);
-    let cur_cell = sheet.cell(state.cursor_row, state.cursor_col);
+    let (cur_row, cur_col) = resolve_cursor_target(sheet, state.cursor_row, state.cursor_col);
+    let cur_ref = format!("{}{}", col_to_letters(cur_col), cur_row);
+    let cur_cell = sheet.cell(cur_row, cur_col);
     let cur_val = cur_cell.map(|c| c.value.as_str()).unwrap_or("");
     let cur_formula = match cur_cell.and_then(|c| c.formula.as_deref()) {
         Some("") => "  =<shared>".to_string(),
@@ -1447,6 +1486,38 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
     );
 }
 
+fn resolve_cursor_target(sheet: &Sheet, row: u32, col: u32) -> (u32, u32) {
+    if let Some(m) = sheet.merge_at(row, col) {
+        (m.start_row, m.start_col)
+    } else {
+        (row, col)
+    }
+}
+
+fn hit_test_grid_cell(
+    sheet: &Sheet,
+    grid_cols: &[(u16, u16, u32)],
+    clicked_row: u32,
+    mx: u16,
+) -> Option<(u32, u32)> {
+    if let Some(&(_, _, clicked_col)) = grid_cols.iter().find(|&&(x1, x2, _)| mx >= x1 && mx < x2) {
+        return Some(resolve_cursor_target(sheet, clicked_row, clicked_col));
+    }
+    // Check 1-char internal separators absorbed by a horizontal merge.
+    for pair in grid_cols.windows(2) {
+        let (_, left_x2, left_col) = pair[0];
+        let (right_x1, _, right_col) = pair[1];
+        if mx >= left_x2
+            && mx < right_x1
+            && let Some(m) = sheet.merge_at(clicked_row, left_col)
+            && m.contains(clicked_row, right_col)
+        {
+            return Some((m.start_row, m.start_col));
+        }
+    }
+    None
+}
+
 fn contrast_fg(r: u8, g: u8, b: u8) -> Color {
     let luminance = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
     if luminance > 140.0 {
@@ -1505,7 +1576,7 @@ fn build_grid_row_spans(
                 highlights.contains_key(&(sheet.name.clone(), m.start_row, m.start_col));
             let is_cursor = m.contains(cursor_row, cursor_col);
             let is_formula = anchor.and_then(|c| c.formula.as_ref()).is_some();
-            let fill = anchor.and_then(|c| c.fill);
+            let fill = sheet.fill_at(m.start_row, m.start_col);
 
             let style = if is_highlighted {
                 Style::default()
@@ -1517,7 +1588,7 @@ fn build_grid_row_spans(
                     .fg(contrast_fg(r, g, b))
                     .bg(Color::Rgb(r, g, b))
                     .add_modifier(Modifier::BOLD);
-                if is_cursor && row == mid_row && !text.is_empty() {
+                if is_cursor {
                     s = s.add_modifier(Modifier::UNDERLINED);
                 }
                 s
@@ -1536,8 +1607,16 @@ fn build_grid_row_spans(
                 Style::default().fg(Color::White)
             };
 
+            let edge_style = if is_cursor && fill.is_some() {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+
             spans.push(Span::styled(formatted, style));
-            spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled("│", edge_style));
             i += 1;
             continue;
         }
@@ -1660,10 +1739,19 @@ fn center_pad(text: &str, width: usize) -> String {
 }
 
 fn print_plain_snapshot(path: &Path, sheet: &Sheet) {
-    let widths = compute_col_widths(sheet);
-    let row_label_w = sheet.max_row.max(1).to_string().len().max(2);
+    print!("{}", format_plain_snapshot(path, sheet));
+}
 
-    println!(
+fn format_plain_snapshot(path: &Path, sheet: &Sheet) -> String {
+    use std::fmt::Write;
+    let widths = compute_col_widths(sheet);
+    let max_row = sheet.max_row.max(1);
+    let max_col = sheet.max_col.max(1);
+    let row_label_w = max_row.to_string().len().max(2);
+    let mut out = String::new();
+
+    let _ = writeln!(
+        out,
         "xlsgit snapshot | {} | Sheet: {} ({} rows x {} cols, {} formulas)",
         path.display(),
         sheet.name,
@@ -1672,21 +1760,21 @@ fn print_plain_snapshot(path: &Path, sheet: &Sheet) {
         sheet.formula_count()
     );
 
-    print!("{:>width$} |", "", width = row_label_w);
-    for col in 1..=sheet.max_col.max(1) {
+    let _ = write!(out, "{:>width$} |", "", width = row_label_w);
+    for col in 1..=max_col {
         let w = *widths.get((col - 1) as usize).unwrap_or(&8);
-        print!("{}|", center_pad(&col_to_letters(col), w));
+        let _ = write!(out, "{}|", center_pad(&col_to_letters(col), w));
     }
-    println!();
+    out.push('\n');
 
-    for row in 1..=sheet.max_row.max(1) {
-        print!("{row:>row_label_w$} |");
+    for row in 1..=max_row {
+        let _ = write!(out, "{row:>row_label_w$} |");
         let mut col = 1u32;
-        while col <= sheet.max_col.max(1) {
+        while col <= max_col {
             if let Some(m) = sheet.merge_at(row, col) {
                 let mut merged_w = 0usize;
                 let mut c = col;
-                while c <= m.end_col.min(sheet.max_col.max(1)) {
+                while c <= m.end_col.min(max_col) {
                     if c > col {
                         merged_w += 1;
                     }
@@ -1704,7 +1792,7 @@ fn print_plain_snapshot(path: &Path, sheet: &Sheet) {
                 } else {
                     String::new()
                 };
-                print!("{}|", center_or_truncate(&text, merged_w));
+                let _ = write!(out, "{}|", center_or_truncate(&text, merged_w));
                 col = c;
                 continue;
             }
@@ -1714,11 +1802,12 @@ fn print_plain_snapshot(path: &Path, sheet: &Sheet) {
             if cell.and_then(|c| c.formula.as_ref()).is_some() {
                 text.push('*');
             }
-            print!("{}|", truncate_pad(&format!(" {text}"), w));
+            let _ = write!(out, "{}|", truncate_pad(&format!(" {text}"), w));
             col += 1;
         }
-        println!();
+        out.push('\n');
     }
+    out
 }
 
 #[cfg(test)]
@@ -1740,9 +1829,10 @@ mod tests {
                 reference: "A1".to_string(),
                 value: "Acme Corp".to_string(),
                 formula: None,
-                fill: Some((135, 206, 235)),
             },
         );
+        let mut fills = HashMap::new();
+        fills.insert((1, 1), (135, 206, 235));
         let sheet = Sheet {
             name: "Users".to_string(),
             cells,
@@ -1752,6 +1842,7 @@ mod tests {
                 end_row: 3,
                 end_col: 3,
             }],
+            fills,
             max_row: 3,
             max_col: 3,
         };
@@ -1759,11 +1850,14 @@ mod tests {
         let highlights = HashMap::new();
 
         // Top row of 3-row merge: blank fill spacer spanning all 3 cols (8+1+8+1+8 = 26)
+        // with cursor cue preserved on top row (underlined + cyan edge).
         let row1 = build_grid_row_spans(&sheet, 1, &visible_cols, 1, 1, &highlights);
         assert_eq!(row1.len(), 2); // merged span + right edge separator
         assert_eq!(row1[0].content.len(), 26);
         assert_eq!(row1[0].content.trim(), "");
         assert_eq!(row1[0].style.bg, Some(Color::Rgb(135, 206, 235)));
+        assert!(row1[0].style.add_modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(row1[1].style.fg, Some(Color::Cyan));
 
         // Middle row: centered text with sky blue bg preserved even when cursor is on A1
         let row2 = build_grid_row_spans(&sheet, 2, &visible_cols, 1, 1, &highlights);
@@ -1777,6 +1871,17 @@ mod tests {
         let widths = compute_col_widths(&sheet);
         assert_eq!(widths[0], 3);
 
+        // Clicking an absorbed internal separator between col 1 and col 2 snaps to anchor (1, 1).
+        let grid_cols = [(4u16, 12u16, 1u32), (13u16, 21u16, 2u32), (22u16, 30u16, 3u32)];
+        assert_eq!(hit_test_grid_cell(&sheet, &grid_cols, 2, 12), Some((1, 1)));
+        assert_eq!(resolve_cursor_target(&sheet, 2, 3), (1, 1));
+
+        // Plain snapshot formats merged banner centered on the middle row.
+        let snap = format_plain_snapshot(Path::new("test.xlsx"), &sheet);
+        let snap_lines: Vec<&str> = snap.lines().collect();
+        assert!(snap_lines[3].contains("Acme Corp"));
+        assert!(!snap_lines[2].contains("Acme Corp"));
+
         // Normal unmerged cells with Excel zebra fills must keep native terminal colors (no bg override).
         let mut normal_cells = BTreeMap::new();
         normal_cells.insert(
@@ -1787,13 +1892,15 @@ mod tests {
                 reference: "A4".to_string(),
                 value: "1".to_string(),
                 formula: None,
-                fill: Some((242, 245, 249)),
             },
         );
+        let mut normal_fills = HashMap::new();
+        normal_fills.insert((4, 1), (242, 245, 249));
         let normal_sheet = Sheet {
             name: "Users".to_string(),
             cells: normal_cells,
             merges: Vec::new(),
+            fills: normal_fills,
             max_row: 4,
             max_col: 1,
         };

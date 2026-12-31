@@ -48,7 +48,8 @@ xlsgit watch random_users.xlsx
 ```
 
 ## Watch Mode Controls
-- **Mouse**: left-click any cell to select it, left-click a sheet tab to switch, scroll wheel over the grid or open Diff/Logs drawer *(hold `Shift` to drag-select terminal text)*
+- **Mouse**: left-click any cell (or merged banner) to select it, left-click a sheet tab to switch, scroll wheel over the grid or open Diff/Logs drawer *(hold `Shift` to drag-select terminal text)*
+- **Merged banners & fills**: merged ranges render centered across their spanned columns with solid RGB, theme, or indexed banner fills (normal unmerged cells keep native dark terminal colors)
 - **Arrow keys**: move cursor & scroll (`Ctrl+Arrows`: fast scroll — 10 rows / 3 cols; `j`/`k` also scroll vertically)
 - **`PgUp` / `PgDn`**: jump 10 rows (scrolls open Diff/Logs drawer by 5 lines)
 - **`Home` / `End`**: jump to the top or bottom of the spreadsheet

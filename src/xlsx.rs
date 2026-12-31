@@ -50,7 +50,6 @@ pub struct Cell {
     pub reference: String,
     pub value: String,
     pub formula: Option<String>,
-    pub fill: Option<(u8, u8, u8)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +57,9 @@ pub struct Sheet {
     pub name: String,
     pub cells: BTreeMap<(u32, u32), Cell>,
     pub merges: Vec<MergeRange>,
+    /// Solid background fills for both populated and empty styled cells (kept separate from
+    /// `cells` so empty styled anchors don't affect value/formula diffs).
+    pub fills: HashMap<(u32, u32), (u8, u8, u8)>,
     pub max_row: u32,
     pub max_col: u32,
 }
@@ -67,8 +69,24 @@ impl Sheet {
         self.cells.get(&(row, col))
     }
 
+    pub fn fill_at(&self, row: u32, col: u32) -> Option<(u8, u8, u8)> {
+        self.fills.get(&(row, col)).copied()
+    }
+
     pub fn merge_at(&self, row: u32, col: u32) -> Option<MergeRange> {
-        self.merges.iter().copied().find(|m| m.contains(row, col))
+        if self.merges.is_empty() {
+            return None;
+        }
+        // `merges` is sorted by `(start_row, start_col)`, allowing early exit.
+        for &m in &self.merges {
+            if m.start_row > row {
+                break;
+            }
+            if m.contains(row, col) {
+                return Some(m);
+            }
+        }
+        None
     }
 
     pub fn formula_count(&self) -> usize {
@@ -132,8 +150,13 @@ pub fn parse_workbook_bytes(bytes: &[u8]) -> Result<Workbook> {
         None => Vec::new(),
     };
 
+    let theme_colors = match read_zip_text(&mut archive, "xl/theme/theme1.xml", &mut total_bytes)? {
+        Some(xml) => parse_theme_colors(&xml)?,
+        None => [None; 12],
+    };
+
     let cell_styles = match read_zip_text(&mut archive, "xl/styles.xml", &mut total_bytes)? {
-        Some(xml) => parse_cell_styles(&xml)?,
+        Some(xml) => parse_cell_styles(&xml, &theme_colors)?,
         None => HashMap::new(),
     };
 
@@ -318,7 +341,227 @@ fn parse_shared_strings(xml: &str) -> Result<Vec<String>> {
     Ok(strings)
 }
 
-fn parse_cell_styles(xml: &str) -> Result<HashMap<usize, CellStyle>> {
+// ECMA-376 §18.8.27 default legacy indexed color palette (indices 0..=63).
+const INDEXED_PALETTE: [(u8, u8, u8); 64] = [
+    (0, 0, 0),       (255, 255, 255), (255, 0, 0),     (0, 255, 0),
+    (0, 0, 255),     (255, 255, 0),   (255, 0, 255),   (0, 255, 255),
+    (0, 0, 0),       (255, 255, 255), (255, 0, 0),     (0, 255, 0),
+    (0, 0, 255),     (255, 255, 0),   (255, 0, 255),   (0, 255, 255),
+    (128, 0, 0),     (0, 128, 0),     (0, 0, 128),     (128, 128, 0),
+    (128, 0, 128),   (0, 128, 128),   (192, 192, 192), (128, 128, 128),
+    (153, 153, 255), (153, 51, 102),  (255, 255, 204), (204, 255, 255),
+    (102, 0, 102),   (255, 128, 128), (0, 102, 204),   (204, 204, 255),
+    (0, 0, 128),     (255, 0, 255),   (255, 255, 0),   (0, 255, 255),
+    (128, 0, 128),   (128, 0, 0),     (0, 128, 128),   (0, 0, 255),
+    (0, 204, 255),   (204, 255, 255), (204, 255, 204), (255, 255, 153),
+    (153, 204, 255), (255, 153, 204), (204, 153, 255), (255, 204, 153),
+    (51, 102, 255),  (51, 204, 204),  (153, 204, 0),   (255, 204, 0),
+    (255, 153, 0),   (255, 102, 0),   (102, 102, 153), (150, 150, 150),
+    (0, 51, 102),    (51, 153, 102),  (0, 51, 0),      (51, 51, 0),
+    (153, 51, 0),    (153, 51, 102),  (51, 51, 153),   (51, 51, 51),
+];
+
+fn parse_theme_colors(xml: &str) -> Result<[Option<(u8, u8, u8)>; 12]> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut colors = [None; 12];
+    let mut in_clr_scheme = false;
+    let mut current_slot: Option<usize> = None;
+
+    loop {
+        match reader.read_event()? {
+            Event::Start(e) => match e.local_name().as_ref() {
+                "clrScheme" => in_clr_scheme = true,
+                name if in_clr_scheme => {
+                    if let Some(slot) = theme_slot_index(name) {
+                        current_slot = Some(slot);
+                    } else if let Some(slot) = current_slot {
+                        match name {
+                            "srgbClr" => {
+                                if let Some(val) = attr_value(&e, "val") {
+                                    colors[slot] = parse_rgb_hex_allow_white(&val);
+                                }
+                            }
+                            "sysClr" => {
+                                if let Some(val) = attr_value(&e, "lastClr") {
+                                    colors[slot] = parse_rgb_hex_allow_white(&val);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Event::Empty(e) if in_clr_scheme => {
+                if let Some(slot) = current_slot {
+                    match e.local_name().as_ref() {
+                        "srgbClr" => {
+                            if let Some(val) = attr_value(&e, "val") {
+                                colors[slot] = parse_rgb_hex_allow_white(&val);
+                            }
+                        }
+                        "sysClr" => {
+                            if let Some(val) = attr_value(&e, "lastClr") {
+                                colors[slot] = parse_rgb_hex_allow_white(&val);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Event::End(e) => {
+                let name = e.local_name();
+                if name.as_ref() == "clrScheme" {
+                    in_clr_scheme = false;
+                    current_slot = None;
+                } else if in_clr_scheme && theme_slot_index(name.as_ref()).is_some() {
+                    current_slot = None;
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+
+    Ok(colors)
+}
+
+fn theme_slot_index(name: &str) -> Option<usize> {
+    // ECMA-376 Excel theme index mapping (lt1/dk1 and lt2/dk2 are swapped relative to XML order).
+    match name {
+        "lt1" => Some(0),
+        "dk1" => Some(1),
+        "lt2" => Some(2),
+        "dk2" => Some(3),
+        "accent1" => Some(4),
+        "accent2" => Some(5),
+        "accent3" => Some(6),
+        "accent4" => Some(7),
+        "accent5" => Some(8),
+        "accent6" => Some(9),
+        "hlink" => Some(10),
+        "folHlink" => Some(11),
+        _ => None,
+    }
+}
+
+/// Applies an ECMA-376 Excel theme `tint` (-1.0..=1.0) in HSL luminance space.
+fn apply_tint((r, g, b): (u8, u8, u8), tint: f64) -> (u8, u8, u8) {
+    let t = tint.clamp(-1.0, 1.0);
+    if t == 0.0 {
+        return (r, g, b);
+    }
+
+    let rf = f64::from(r) / 255.0;
+    let gf = f64::from(g) / 255.0;
+    let bf = f64::from(b) / 255.0;
+
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let l = (max + min) / 2.0;
+
+    let (h, s) = if delta == 0.0 {
+        (0.0, 0.0)
+    } else {
+        let s = if l > 0.5 {
+            delta / (2.0 - max - min)
+        } else {
+            delta / (max + min)
+        };
+        let h = if (max - rf).abs() < f64::EPSILON {
+            let mut hv = (gf - bf) / delta;
+            if gf < bf {
+                hv += 6.0;
+            }
+            hv / 6.0
+        } else if (max - gf).abs() < f64::EPSILON {
+            ((bf - rf) / delta + 2.0) / 6.0
+        } else {
+            ((rf - gf) / delta + 4.0) / 6.0
+        };
+        (h, s)
+    };
+
+    let l_tinted = if t < 0.0 {
+        l * (1.0 + t)
+    } else {
+        l * (1.0 - t) + t
+    }
+    .clamp(0.0, 1.0);
+
+    let (ro, go, bo) = if s == 0.0 {
+        (l_tinted, l_tinted, l_tinted)
+    } else {
+        let q = if l_tinted < 0.5 {
+            l_tinted * (1.0 + s)
+        } else {
+            l_tinted + s - l_tinted * s
+        };
+        let p = 2.0 * l_tinted - q;
+        let hue_to_rgb = |mut tc: f64| -> f64 {
+            if tc < 0.0 {
+                tc += 1.0;
+            } else if tc > 1.0 {
+                tc -= 1.0;
+            }
+            if tc < 1.0 / 6.0 {
+                p + (q - p) * 6.0 * tc
+            } else if tc < 0.5 {
+                q
+            } else if tc < 2.0 / 3.0 {
+                p + (q - p) * (2.0 / 3.0 - tc) * 6.0
+            } else {
+                p
+            }
+        };
+        (
+            hue_to_rgb(h + 1.0 / 3.0),
+            hue_to_rgb(h),
+            hue_to_rgb(h - 1.0 / 3.0),
+        )
+    };
+
+    (
+        (ro * 255.0).round().clamp(0.0, 255.0) as u8,
+        (go * 255.0).round().clamp(0.0, 255.0) as u8,
+        (bo * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn resolve_fg_color(e: &BytesStart<'_>, theme_colors: &[Option<(u8, u8, u8)>; 12]) -> Option<(u8, u8, u8)> {
+    let raw = if let Some(rgb_str) = attr_value(e, "rgb") {
+        parse_argb_rgb_allow_white(&rgb_str)?
+    } else if let Some(theme_str) = attr_value(e, "theme") {
+        let idx = theme_str.parse::<usize>().ok()?;
+        let base = (*theme_colors.get(idx)?)?;
+        if let Some(tint_str) = attr_value(e, "tint")
+            && let Ok(tint) = tint_str.parse::<f64>()
+            && tint.is_finite()
+        {
+            apply_tint(base, tint)
+        } else {
+            base
+        }
+    } else {
+        let idx_str = attr_value(e, "indexed")?;
+        let idx = idx_str.parse::<usize>().ok()?;
+        *INDEXED_PALETTE.get(idx)?
+    };
+
+    // Treat solid white as default/no-fill so dark terminals stay readable.
+    if raw == (255, 255, 255) {
+        return None;
+    }
+    Some(raw)
+}
+
+fn parse_cell_styles(
+    xml: &str,
+    theme_colors: &[Option<(u8, u8, u8)>; 12],
+) -> Result<HashMap<usize, CellStyle>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -351,23 +594,16 @@ fn parse_cell_styles(xml: &str) -> Result<HashMap<usize, CellStyle>> {
                         attr_value(&e, "patternType").as_deref() == Some("solid");
                 }
                 "fgColor" if in_pattern_fill && cur_fill_solid => {
-                    if let Some(rgb_str) = attr_value(&e, "rgb") {
-                        cur_fill_rgb = parse_argb_rgb(&rgb_str);
-                    }
+                    cur_fill_rgb = resolve_fg_color(&e, theme_colors);
                 }
                 "cellXfs" => {
                     in_cell_xfs = true;
                     xf_index = 0;
                 }
                 "xf" if in_cell_xfs => {
-                    let num_fmt = attr_value(&e, "numFmtId")
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .and_then(|id| classify_num_fmt(id, &custom_fmts));
-                    let fill = attr_value(&e, "fillId")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .and_then(|id| fills.get(id).copied().flatten());
-                    if num_fmt.is_some() || fill.is_some() {
-                        xf_styles.insert(xf_index, CellStyle { num_fmt, fill });
+                    let style = parse_xf_style(&e, &custom_fmts, &fills);
+                    if style.num_fmt.is_some() || style.fill.is_some() {
+                        xf_styles.insert(xf_index, style);
                     }
                     xf_index += 1;
                 }
@@ -378,20 +614,16 @@ fn parse_cell_styles(xml: &str) -> Result<HashMap<usize, CellStyle>> {
                 "fill" if in_fills => {
                     fills.push(None);
                 }
+                "patternFill" if in_fill => {
+                    cur_fill_solid = false;
+                }
                 "fgColor" if in_pattern_fill && cur_fill_solid => {
-                    if let Some(rgb_str) = attr_value(&e, "rgb") {
-                        cur_fill_rgb = parse_argb_rgb(&rgb_str);
-                    }
+                    cur_fill_rgb = resolve_fg_color(&e, theme_colors);
                 }
                 "xf" if in_cell_xfs => {
-                    let num_fmt = attr_value(&e, "numFmtId")
-                        .and_then(|s| s.parse::<u32>().ok())
-                        .and_then(|id| classify_num_fmt(id, &custom_fmts));
-                    let fill = attr_value(&e, "fillId")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .and_then(|id| fills.get(id).copied().flatten());
-                    if num_fmt.is_some() || fill.is_some() {
-                        xf_styles.insert(xf_index, CellStyle { num_fmt, fill });
+                    let style = parse_xf_style(&e, &custom_fmts, &fills);
+                    if style.num_fmt.is_some() || style.fill.is_some() {
+                        xf_styles.insert(xf_index, style);
                     }
                     xf_index += 1;
                 }
@@ -418,7 +650,39 @@ fn parse_cell_styles(xml: &str) -> Result<HashMap<usize, CellStyle>> {
     Ok(xf_styles)
 }
 
-fn parse_argb_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+fn parse_xf_style(
+    e: &BytesStart<'_>,
+    custom_fmts: &HashMap<u32, String>,
+    fills: &[Option<(u8, u8, u8)>],
+) -> CellStyle {
+    let num_fmt = attr_value(e, "numFmtId")
+        .and_then(|s| s.parse::<u32>().ok())
+        .and_then(|id| classify_num_fmt(id, custom_fmts));
+    let apply_fill = attr_value(e, "applyFill")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let fill = if apply_fill {
+        attr_value(e, "fillId")
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|id| fills.get(id).copied().flatten())
+    } else {
+        None
+    };
+    CellStyle { num_fmt, fill }
+}
+
+fn parse_rgb_hex_allow_white(raw: &str) -> Option<(u8, u8, u8)> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn parse_argb_rgb_allow_white(raw: &str) -> Option<(u8, u8, u8)> {
     let hex = raw.trim().trim_start_matches('#');
     let rgb = match hex.len() {
         8 => {
@@ -431,14 +695,7 @@ fn parse_argb_rgb(raw: &str) -> Option<(u8, u8, u8)> {
         6 => hex,
         _ => return None,
     };
-    let r = u8::from_str_radix(&rgb[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&rgb[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&rgb[4..6], 16).ok()?;
-    // Treat solid white as default/no-fill so dark terminals stay readable.
-    if (r, g, b) == (255, 255, 255) {
-        return None;
-    }
-    Some((r, g, b))
+    parse_rgb_hex_allow_white(rgb)
 }
 
 fn record_num_fmt(e: &BytesStart<'_>, custom_fmts: &mut HashMap<u32, String>) {
@@ -708,6 +965,7 @@ fn parse_worksheet(
 
     let mut cells: BTreeMap<(u32, u32), Cell> = BTreeMap::new();
     let mut merges: Vec<MergeRange> = Vec::new();
+    let mut fills: HashMap<(u32, u32), (u8, u8, u8)> = HashMap::new();
     let mut max_row = 0u32;
     let mut max_col = 0u32;
 
@@ -764,8 +1022,6 @@ fn parse_worksheet(
                     if let Some(r) = attr_value(&e, "ref")
                         && let Some(m) = parse_merge_ref(&r)
                     {
-                        max_row = max_row.max(m.end_row);
-                        max_col = max_col.max(m.end_col);
                         merges.push(m);
                     }
                 }
@@ -782,7 +1038,7 @@ fn parse_worksheet(
                     next_col = 1;
                 }
                 "c" => {
-                    // Self-closing empty cell (styling only)
+                    // Self-closing empty cell (may carry fill styling for an empty banner anchor)
                     let r = attr_value(&e, "r").unwrap_or_else(|| {
                         if cur_row > 0 {
                             format!("{}{cur_row}", col_to_letters(next_col))
@@ -791,6 +1047,11 @@ fn parse_worksheet(
                         }
                     });
                     if let Some((row, col)) = parse_cell_ref(&r) {
+                        if let Some(style_idx) = attr_value(&e, "s").and_then(|s| s.parse::<usize>().ok())
+                            && let Some(fill) = cell_styles.get(&style_idx).and_then(|st| st.fill)
+                        {
+                            fills.insert((row, col), fill);
+                        }
                         max_row = max_row.max(row);
                         max_col = max_col.max(col);
                         next_col = col + 1;
@@ -805,8 +1066,6 @@ fn parse_worksheet(
                     if let Some(r) = attr_value(&e, "ref")
                         && let Some(m) = parse_merge_ref(&r)
                     {
-                        max_row = max_row.max(m.end_row);
-                        max_col = max_col.max(m.end_col);
                         merges.push(m);
                     }
                 }
@@ -885,9 +1144,12 @@ fn parse_worksheet(
                             }
                         };
 
-                        let fill = cell_style
+                        if let Some(fill) = cell_style
                             .and_then(|idx| cell_styles.get(&idx))
-                            .and_then(|s| s.fill);
+                            .and_then(|s| s.fill)
+                        {
+                            fills.insert((row, col), fill);
+                        }
 
                         let formula = if has_formula && !f_buf.trim().is_empty() {
                             Some(f_buf.trim().to_string())
@@ -906,7 +1168,6 @@ fn parse_worksheet(
                                     reference: cell_ref.clone(),
                                     value: sanitize_single_line(&value),
                                     formula,
-                                    fill,
                                 },
                             );
                         }
@@ -919,10 +1180,29 @@ fn parse_worksheet(
         }
     }
 
+    merges.sort_unstable_by_key(|m| (m.start_row, m.start_col));
+    // Expand sheet bounds only for reasonable layout merges; guard against full-sheet merges
+    // like A1:XFD1048576 inflating snapshots and End navigation.
+    let base_max_row = max_row.max(1);
+    let base_max_col = max_col.max(1);
+    for m in &merges {
+        let row_span = m.end_row.saturating_sub(m.start_row);
+        let col_span = m.end_col.saturating_sub(m.start_col);
+        if row_span <= 100
+            && col_span <= 50
+            && m.end_row <= base_max_row.saturating_add(500)
+            && m.end_col <= base_max_col.saturating_add(100)
+        {
+            max_row = max_row.max(m.end_row);
+            max_col = max_col.max(m.end_col);
+        }
+    }
+
     Ok(Sheet {
         name: name.to_string(),
         cells,
         merges,
+        fills,
         max_row,
         max_col,
     })
@@ -930,8 +1210,10 @@ fn parse_worksheet(
 
 pub fn parse_merge_ref(reference: &str) -> Option<MergeRange> {
     let (start_s, end_s) = reference.split_once(':')?;
-    let (r1, c1) = parse_cell_ref(start_s.trim())?;
-    let (r2, c2) = parse_cell_ref(end_s.trim())?;
+    let start_clean = start_s.trim().replace('$', "");
+    let end_clean = end_s.trim().replace('$', "");
+    let (r1, c1) = parse_cell_ref(&start_clean)?;
+    let (r2, c2) = parse_cell_ref(&end_clean)?;
     let start_row = r1.min(r2);
     let end_row = r1.max(r2);
     let start_col = c1.min(c2);
@@ -1269,23 +1551,45 @@ mod tests {
 
     #[test]
     fn parses_merge_cells_and_solid_fill_rgb() {
+        let theme_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+  <a:themeElements>
+    <a:clrScheme name="Office">
+      <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+      <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+      <a:dk2><a:srgbClr val="1F4E78"/></a:dk2>
+      <a:lt2><a:srgbClr val="E7E6E6"/></a:lt2>
+      <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+    </a:clrScheme>
+  </a:themeElements>
+</a:theme>"#;
+        let theme = parse_theme_colors(theme_xml).unwrap();
+
         let styles_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <fills count="3">
+  <fills count="5">
     <fill><patternFill patternType="none"/></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FFFFFFFF"/></patternFill></fill>
     <fill><patternFill patternType="solid"><fgColor rgb="FF87CEEB"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor theme="4" tint="0.5"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor indexed="44"/></patternFill></fill>
   </fills>
-  <cellXfs count="3">
+  <cellXfs count="6">
     <xf numFmtId="0" fillId="0"/>
     <xf numFmtId="0" fillId="1"/>
     <xf numFmtId="0" fillId="2"/>
+    <xf numFmtId="0" fillId="2" applyFill="0"/>
+    <xf numFmtId="0" fillId="3"/>
+    <xf numFmtId="0" fillId="4"/>
   </cellXfs>
 </styleSheet>"#;
-        let styles = parse_cell_styles(styles_xml).unwrap();
+        let styles = parse_cell_styles(styles_xml, &theme).unwrap();
         assert!(!styles.contains_key(&0));
         assert!(!styles.contains_key(&1)); // pure white ignored
         assert_eq!(styles.get(&2).unwrap().fill, Some((135, 206, 235)));
+        assert!(!styles.contains_key(&3)); // applyFill="0" respected
+        assert_eq!(styles.get(&4).unwrap().fill, Some(apply_tint((68, 114, 196), 0.5))); // theme="4" + tint
+        assert_eq!(styles.get(&5).unwrap().fill, Some((153, 204, 255))); // indexed="44"
 
         let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -1293,13 +1597,19 @@ mod tests {
     <row r="1">
       <c r="A1" s="2" t="inlineStr"><is><t>Banner</t></is></c>
     </row>
+    <row r="5">
+      <c r="A5" s="4"/>
+      <c r="B5" s="5"></c>
+    </row>
   </sheetData>
-  <mergeCells count="1">
-    <mergeCell ref="A1:L3"/>
+  <mergeCells count="3">
+    <mergeCell ref="$A$1:$L$3"/>
+    <mergeCell ref="A5:C5"/>
+    <mergeCell ref="A1:XFD1048576"/>
   </mergeCells>
 </worksheet>"#;
         let sheet = parse_worksheet("Users", sheet_xml, &[], &styles, false).unwrap();
-        assert_eq!(sheet.merges.len(), 1);
+        assert_eq!(sheet.merges.len(), 3);
         assert_eq!(
             sheet.merge_at(2, 6),
             Some(MergeRange {
@@ -1309,9 +1619,28 @@ mod tests {
                 end_col: 12,
             })
         );
-        assert_eq!(sheet.max_row, 3);
+        // Empty filled anchors retain fill without polluting `cells`.
+        assert!(sheet.cell(5, 1).is_none());
+        assert!(sheet.cell(5, 2).is_none());
+        assert!(sheet.fill_at(5, 1).is_some());
+        assert_eq!(sheet.fill_at(5, 2), Some((153, 204, 255)));
+        // Pathological full-sheet merge must not inflate sheet bounds.
+        assert_eq!(sheet.max_row, 5);
         assert_eq!(sheet.max_col, 12);
-        assert_eq!(sheet.cell(1, 1).unwrap().fill, Some((135, 206, 235)));
+        assert_eq!(sheet.fill_at(1, 1), Some((135, 206, 235)));
+    }
+
+    #[test]
+    fn applies_theme_tint_in_hsl_space() {
+        // #C00000 (192, 0, 0) with tint=0.5:
+        //   HSL luminance tint -> (255, 96, 96)  (preserves full saturation)
+        //   RGB channel tint   -> (224, 128, 128) (wrong)
+        assert_eq!(apply_tint((192, 0, 0), 0.5), (255, 96, 96));
+        assert_eq!(apply_tint((192, 0, 0), -0.5), (96, 0, 0));
+        assert_eq!(apply_tint((68, 114, 196), 0.0), (68, 114, 196));
+        assert_eq!(apply_tint((68, 114, 196), 1.0), (255, 255, 255));
+        assert_eq!(apply_tint((68, 114, 196), -1.0), (0, 0, 0));
+        assert_eq!(apply_tint((128, 128, 128), 0.5), (192, 192, 192));
     }
 
     #[test]

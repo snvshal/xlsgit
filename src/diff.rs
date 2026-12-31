@@ -473,7 +473,6 @@ mod tests {
                             reference: reference.to_string(),
                             value: value.to_string(),
                             formula: formula.map(str::to_string),
-                            fill: None,
                         },
                     );
                 }
@@ -481,6 +480,7 @@ mod tests {
                     name: name.to_string(),
                     cells,
                     merges: Vec::new(),
+                    fills: std::collections::HashMap::new(),
                     max_row,
                     max_col,
                 }
