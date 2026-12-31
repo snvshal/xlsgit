@@ -53,7 +53,7 @@ fn diff_cli_exit_codes_match_diff_convention() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("xlsgit_cli_test_{nanos}"));
+    let dir = std::env::temp_dir().join(format!("xlsgit_cli_test_{}_{nanos}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
 
     let f1 = dir.join("a.xlsx");

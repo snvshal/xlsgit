@@ -47,3 +47,4 @@ On installers/workflows:
 - `sh -n install.sh`
 - PowerShell parser check on `install.ps1`
 - Confirm no stray `OWNER/xlsgit` placeholders or `target/` artifacts are staged.
+- Wait for GitHub CI to finish green on `main` before creating/pushing an annotated release tag (`git tag -a vX.Y.Z -m "Release vX.Y.Z"`).

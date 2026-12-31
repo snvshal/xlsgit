@@ -148,7 +148,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let tmp = std::env::temp_dir().join(format!("xlsgit_test_attrs_{nanos}"));
+        let tmp = std::env::temp_dir().join(format!("xlsgit_test_attrs_{}_{nanos}", std::process::id()));
         fs::write(&tmp, "*.png binary").unwrap();
 
         ensure_lines(&tmp, ATTR_LINES).unwrap();

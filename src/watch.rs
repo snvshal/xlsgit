@@ -839,9 +839,9 @@ fn build_diff_drawer_lines(
         let offscreen_right = rc.cells.iter().any(|c| c.changed && c.col > last_vis_col);
 
         if matches!(rc.kind, RowChangeKind::Removed | RowChangeKind::Modified) {
-            let prefix_mark = if offscreen_left { "‹" } else { "-" };
+            let sep_mark = if offscreen_left { "‹" } else { "│" };
             let mut spans = vec![Span::styled(
-                format!("{prefix_mark}{lead_spaces}{num_str}{label_tail}│"),
+                format!("-{lead_spaces}{num_str}{label_tail}{sep_mark}"),
                 Style::default()
                     .fg(Color::Red)
                     .add_modifier(Modifier::BOLD),
@@ -902,9 +902,9 @@ fn build_diff_drawer_lines(
         }
 
         if matches!(rc.kind, RowChangeKind::Added | RowChangeKind::Modified) {
-            let prefix_mark = if offscreen_left { "‹" } else { "+" };
+            let sep_mark = if offscreen_left { "‹" } else { "│" };
             let mut spans = vec![Span::styled(
-                format!("{prefix_mark}{lead_spaces}{num_str}{label_tail}│"),
+                format!("+{lead_spaces}{num_str}{label_tail}{sep_mark}"),
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::BOLD),
@@ -1621,8 +1621,8 @@ mod tests {
 
         let old_prefix = lines[0].spans.first().unwrap().content.as_ref();
         let new_prefix = lines[1].spans.first().unwrap().content.as_ref();
-        assert!(old_prefix.starts_with('‹'));
-        assert!(new_prefix.starts_with('‹'));
+        assert!(old_prefix.starts_with('-') && old_prefix.ends_with('‹'));
+        assert!(new_prefix.starts_with('+') && new_prefix.ends_with('‹'));
 
         assert_eq!(lines[0].spans.last().unwrap().style.fg, Some(Color::Red));
         assert_eq!(lines[1].spans.last().unwrap().style.fg, Some(Color::Green));

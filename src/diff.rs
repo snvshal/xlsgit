@@ -206,10 +206,14 @@ fn diff_sheet_rows(
         .map(|c| c.row)
         .collect();
 
-    // Single O(populated cells) pass per sheet so distant columns like XFD never blow up memory.
+    // Single O(populated cells) pass per sheet, skipping unchanged rows so distant columns
+    // like XFD and large unchanged sheets never blow up memory.
     let mut row_cols: HashMap<u32, (bool, bool, BTreeSet<u32>)> = HashMap::new();
     if let Some(s) = old_sheet {
         for &(r, c) in s.cells.keys() {
+            if !changed_rows.contains(&r) {
+                continue;
+            }
             let entry = row_cols.entry(r).or_insert_with(|| (false, false, BTreeSet::new()));
             entry.0 = true;
             entry.2.insert(c);
@@ -217,6 +221,9 @@ fn diff_sheet_rows(
     }
     if let Some(s) = new_sheet {
         for &(r, c) in s.cells.keys() {
+            if !changed_rows.contains(&r) {
+                continue;
+            }
             let entry = row_cols.entry(r).or_insert_with(|| (false, false, BTreeSet::new()));
             entry.1 = true;
             entry.2.insert(c);
