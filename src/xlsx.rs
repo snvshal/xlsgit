@@ -15,6 +15,9 @@ enum NumFmtKind {
     Time,
     Duration,
     DateTime,
+    /// Locale-dependent built-in IDs (34-35, 52-56) that represent a date in some East Asian
+    /// locales and a time in others. Preserves whichever components the serial actually carries.
+    DateOrTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +127,22 @@ fn read_zip_text(
     entry_path: &str,
     total_bytes: &mut u64,
 ) -> Result<Option<String>> {
+    read_zip_text_limited(
+        archive,
+        entry_path,
+        total_bytes,
+        MAX_XML_ENTRY_BYTES,
+        MAX_XML_TOTAL_BYTES,
+    )
+}
+
+fn read_zip_text_limited(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    entry_path: &str,
+    total_bytes: &mut u64,
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<Option<String>> {
     let normalized = entry_path.trim_start_matches('/').replace('\\', "/");
 
     let resolved = if archive.by_name(&normalized).is_ok() {
@@ -140,10 +159,10 @@ fn read_zip_text(
         return Ok(None);
     };
 
-    let remaining = MAX_XML_TOTAL_BYTES.saturating_sub(*total_bytes);
-    let cap = MAX_XML_ENTRY_BYTES.min(remaining);
+    let remaining = max_total_bytes.saturating_sub(*total_bytes);
+    let cap = max_entry_bytes.min(remaining);
     if cap == 0 {
-        bail!("Workbook XML exceeds total decompressed size limit ({MAX_XML_TOTAL_BYTES} bytes)");
+        bail!("Workbook XML exceeds total decompressed size limit ({max_total_bytes} bytes)");
     }
 
     let entry = archive.by_name(&name)?;
@@ -334,9 +353,10 @@ fn record_num_fmt(e: &BytesStart<'_>, custom_fmts: &mut HashMap<u32, String>) {
 
 fn classify_num_fmt(id: u32, custom_fmts: &HashMap<u32, String>) -> Option<NumFmtKind> {
     match id {
-        14..=17 | 27..=36 | 50..=58 => return Some(NumFmtKind::Date),
+        14..=17 | 27..=31 | 36 | 50..=51 | 57..=58 => return Some(NumFmtKind::Date),
         46 => return Some(NumFmtKind::Duration),
-        18..=21 | 45 | 47 => return Some(NumFmtKind::Time),
+        18..=21 | 32..=33 | 45 | 47 => return Some(NumFmtKind::Time),
+        34..=35 | 52..=56 => return Some(NumFmtKind::DateOrTime),
         22 => return Some(NumFmtKind::DateTime),
         _ => {}
     }
@@ -413,6 +433,18 @@ fn format_excel_serial(serial: f64, kind: NumFmtKind, use_date_1904: bool) -> Op
             let m = (total_secs % 3600) / 60;
             let s = total_secs % 60;
             Some(format!("{h}:{m:02}:{s:02}"))
+        }
+        NumFmtKind::DateOrTime => {
+            let min_date = if use_date_1904 { 0.0 } else { 1.0 };
+            if serial < min_date {
+                let total_secs = ((serial.fract()) * 86_400.0).round() as u32 % 86_400;
+                let h = total_secs / 3600;
+                let m = (total_secs % 3600) / 60;
+                let s = total_secs % 60;
+                Some(format!("{h:02}:{m:02}:{s:02}"))
+            } else {
+                format_excel_serial_date(serial, use_date_1904)
+            }
         }
         NumFmtKind::Date | NumFmtKind::DateTime => format_excel_serial_date(serial, use_date_1904),
     }
@@ -900,7 +932,32 @@ mod tests {
         custom.insert(167, "[h]:mm:ss".to_string());
         assert_eq!(classify_num_fmt(14, &custom), Some(NumFmtKind::Date));
         assert_eq!(classify_num_fmt(27, &custom), Some(NumFmtKind::Date));
-        assert_eq!(classify_num_fmt(55, &custom), Some(NumFmtKind::Date));
+        assert_eq!(classify_num_fmt(32, &custom), Some(NumFmtKind::Time));
+        assert_eq!(classify_num_fmt(34, &custom), Some(NumFmtKind::DateOrTime));
+        assert_eq!(classify_num_fmt(35, &custom), Some(NumFmtKind::DateOrTime));
+        assert_eq!(classify_num_fmt(55, &custom), Some(NumFmtKind::DateOrTime));
+        assert_eq!(classify_num_fmt(56, &custom), Some(NumFmtKind::DateOrTime));
+        assert_eq!(classify_num_fmt(57, &custom), Some(NumFmtKind::Date));
+        assert_eq!(
+            format_excel_serial(0.5, NumFmtKind::DateOrTime, false).as_deref(),
+            Some("12:00:00")
+        );
+        assert_eq!(
+            format_excel_serial(45365.0, NumFmtKind::DateOrTime, false).as_deref(),
+            Some("2024-03-14")
+        );
+        assert_eq!(
+            format_excel_serial(45365.5, NumFmtKind::DateOrTime, false).as_deref(),
+            Some("2024-03-14 12:00:00")
+        );
+        assert_eq!(
+            format_excel_serial(0.5, NumFmtKind::Time, false).as_deref(),
+            Some("12:00:00")
+        );
+        assert_eq!(
+            format_excel_serial(45365.5, NumFmtKind::Time, false).as_deref(),
+            Some("12:00:00")
+        );
         assert_eq!(classify_num_fmt(20, &custom), Some(NumFmtKind::Time));
         assert_eq!(classify_num_fmt(46, &custom), Some(NumFmtKind::Duration));
         assert_eq!(classify_num_fmt(22, &custom), Some(NumFmtKind::DateTime));
@@ -1035,6 +1092,28 @@ mod tests {
         assert_eq!(sheet.cell(1, 1).unwrap().value, "漢字");
         assert_eq!(sheet.cell(1, 2).unwrap().reference, "B1");
         assert_eq!(sheet.cell(1, 2).unwrap().value, "42");
+    }
+
+    #[test]
+    fn rejects_zip_entry_exceeding_size_cap() {
+        use std::io::Write;
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        let mut buf = Vec::new();
+        {
+            let mut zip = ZipWriter::new(Cursor::new(&mut buf));
+            zip.start_file("xl/test.xml", SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&vec![b'a'; 256]).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let mut archive = ZipArchive::new(Cursor::new(buf.as_slice())).unwrap();
+        let mut total = 0u64;
+        let err = read_zip_text_limited(&mut archive, "xl/test.xml", &mut total, 64, 128)
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds decompressed size limit"));
     }
 
     #[test]

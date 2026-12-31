@@ -4,14 +4,14 @@ Guide for coding agents working in `xlsgit` (`https://github.com/snvshal/xlsgit`
 
 ## Overview
 `xlsgit` is a cross-platform, single-binary Rust CLI (edition 2024) for:
-- Cell-level Git diffs (`textconv`) across all `.xlsx`/`.xlsm` files and all sheets (`Sheet!Cell: value [=formula]`)
+- Row-paired Git diffs (`textconv`) across all `.xlsx`/`.xlsm` files and all sheets (`Sheet!R<n>: A=val | B=val` with `--cells` fallback for `Sheet!Cell: value [=formula]`)
 - Direct workbook-to-workbook diffing (`xlsgit diff old.xlsx new.xlsx`)
 - Live terminal spreadsheet watching (`xlsgit watch file.xlsx`) built with `ratatui` (using `ratatui::crossterm` re-export — do not add a separate `crossterm` crate)
 
 ## Repository Layout
 - `src/main.rs` — `clap` CLI definitions and subcommand dispatch (`init`, `textconv`, `diff`, `watch`)
 - `src/xlsx.rs` — Pure `zip` + `quick-xml` parser (no Excel/COM/Python dependency)
-- `src/diff.rs` — `format_textconv` (always includes `Sheet!Cell` prefix per line), `diff_workbooks`, and colored/plain diff reporting
+- `src/diff.rs` — `format_textconv` (row-paired `Sheet!R<n>: COL=val` with escaped `|`/`\` by default, or `--cells` for cell-per-line, plus `# sha256:` trailer), `diff_workbook_rows`, and colored/plain diff reporting
 - `src/git_setup.rs` — Idempotent `init` / `init --global` (writes `.gitattributes`, `.gitignore`, `diff.xlsx.textconv`, `diff.xlsx.cachetextconv false`)
 - `src/watch.rs` — Live `ratatui` TUI: sheet tabs, scrolling, green flash highlights, copy hotkeys (`c`/`t`), boxed cell/formula bar (top) & status bar (bottom), toggleable scrollable Logs (`l`) & live Git Diff (`d`) drawers
 - `install.sh` / `install.ps1` — One-line installers targeting `snvshal/xlsgit` GitHub Releases with strict SHA-256 verification

@@ -1,4 +1,4 @@
-use crate::xlsx::{Sheet, Workbook};
+use crate::xlsx::{Sheet, Workbook, col_to_letters};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
@@ -69,7 +69,8 @@ pub fn format_textconv(wb: &Workbook, cells_mode: bool) -> String {
                 let _ = writeln!(out, "{prefix}!{}: {}{f_sfx}", cell.reference, cell.value);
             }
         } else {
-            // `sheet.cells` is a BTreeMap sorted by (row, col), so build each row in one O(N) pass.
+            // `sheet.cells` is a BTreeMap sorted by (row, col). Emit only populated cells
+            // as `COL=value` with `\` and `|` escaped so sparse rows stay compact and unambiguous.
             let mut cur_row: Option<u32> = None;
             let mut cols: Vec<String> = Vec::new();
             for (&(row, col), cell) in &sheet.cells {
@@ -80,11 +81,9 @@ pub fn format_textconv(wb: &Workbook, cells_mode: bool) -> String {
                     }
                     cur_row = Some(row);
                 }
-                while cols.len() + 1 < col as usize {
-                    cols.push(String::new());
-                }
-                let f_sfx = format_formula_suffix(&cell.formula);
-                cols.push(format!("{}{f_sfx}", cell.value));
+                let f_sfx = escape_row_cell(&format_formula_suffix(&cell.formula));
+                let escaped = escape_row_cell(&cell.value);
+                cols.push(format!("{}={escaped}{f_sfx}", col_to_letters(col)));
             }
             if let Some(last_row) = cur_row {
                 let _ = writeln!(out, "{prefix}!R{last_row}: {}", cols.join(" | "));
@@ -105,6 +104,13 @@ pub fn format_sheet_prefix(name: &str) -> String {
     } else {
         name.to_string()
     }
+}
+
+fn escape_row_cell(value: &str) -> String {
+    if !value.contains('|') && !value.contains('\\') {
+        return value.to_string();
+    }
+    value.replace('\\', "\\\\").replace('|', "\\|")
 }
 
 /// Computes cell-level differences across every sheet between two workbooks.
@@ -200,26 +206,28 @@ fn diff_sheet_rows(
         .map(|c| c.row)
         .collect();
 
-    // Single O(N) pass per sheet to gather (has_old, has_new, last_col) for every row.
-    let mut row_meta: HashMap<u32, (bool, bool, u32)> = HashMap::new();
+    // Single O(populated cells) pass per sheet so distant columns like XFD never blow up memory.
+    let mut row_cols: HashMap<u32, (bool, bool, BTreeSet<u32>)> = HashMap::new();
     if let Some(s) = old_sheet {
         for &(r, c) in s.cells.keys() {
-            let entry = row_meta.entry(r).or_insert((false, false, 0));
+            let entry = row_cols.entry(r).or_insert_with(|| (false, false, BTreeSet::new()));
             entry.0 = true;
-            entry.2 = entry.2.max(c);
+            entry.2.insert(c);
         }
     }
     if let Some(s) = new_sheet {
         for &(r, c) in s.cells.keys() {
-            let entry = row_meta.entry(r).or_insert((false, false, 0));
+            let entry = row_cols.entry(r).or_insert_with(|| (false, false, BTreeSet::new()));
             entry.1 = true;
-            entry.2 = entry.2.max(c);
+            entry.2.insert(c);
         }
     }
 
     let mut out = Vec::new();
     for row in changed_rows {
-        let (has_old, has_new, last_col) = row_meta.get(&row).copied().unwrap_or((false, false, 0));
+        let Some((has_old, has_new, cols)) = row_cols.remove(&row) else {
+            continue;
+        };
 
         let kind = match (has_old, has_new) {
             (false, true) => RowChangeKind::Added,
@@ -227,8 +235,8 @@ fn diff_sheet_rows(
             _ => RowChangeKind::Modified,
         };
 
-        let mut cells = Vec::with_capacity(last_col as usize);
-        for col in 1..=last_col {
+        let mut cells = Vec::with_capacity(cols.len());
+        for col in cols {
             let old_cell = old_sheet.and_then(|s| s.cell(row, col));
             let new_cell = new_sheet.and_then(|s| s.cell(row, col));
             let old_val = old_cell.map(|c| c.value.as_str()).unwrap_or("");
@@ -258,26 +266,46 @@ fn diff_sheet_rows(
     out
 }
 
+pub fn format_diff_with_status(
+    old_wb: &Workbook,
+    new_wb: &Workbook,
+    cells_mode: bool,
+    use_color: bool,
+) -> (String, bool) {
+    let bytes_differ =
+        !old_wb.hash.is_empty() && !new_wb.hash.is_empty() && old_wb.hash != new_wb.hash;
+    if cells_mode {
+        let changes = diff_workbooks(old_wb, new_wb);
+        if changes.is_empty() && bytes_differ {
+            return (
+                "No cell value/formula changes (workbook bytes/styles/macros differ).\n"
+                    .to_string(),
+                true,
+            );
+        }
+        let has_diff = !changes.is_empty() || bytes_differ;
+        return (format_cell_diff_report(&changes, use_color), has_diff);
+    }
+
+    let rows = diff_workbook_rows(old_wb, new_wb);
+    if rows.is_empty() && bytes_differ {
+        return (
+            "No cell value/formula changes (workbook bytes/styles/macros differ).\n".to_string(),
+            true,
+        );
+    }
+    let has_diff = !rows.is_empty() || bytes_differ;
+    (format_row_diff_report(&rows, use_color), has_diff)
+}
+
+#[cfg(test)]
 pub fn format_diff_report(
     old_wb: &Workbook,
     new_wb: &Workbook,
     cells_mode: bool,
     use_color: bool,
 ) -> String {
-    let bytes_differ = !old_wb.hash.is_empty() && !new_wb.hash.is_empty() && old_wb.hash != new_wb.hash;
-    if cells_mode {
-        let changes = diff_workbooks(old_wb, new_wb);
-        if changes.is_empty() && bytes_differ {
-            return "No cell value/formula changes (workbook bytes/styles/macros differ).\n".to_string();
-        }
-        return format_cell_diff_report(&changes, use_color);
-    }
-
-    let rows = diff_workbook_rows(old_wb, new_wb);
-    if rows.is_empty() && bytes_differ {
-        return "No cell value/formula changes (workbook bytes/styles/macros differ).\n".to_string();
-    }
-    format_row_diff_report(&rows, use_color)
+    format_diff_with_status(old_wb, new_wb, cells_mode, use_color).0
 }
 
 fn format_cell_diff_report(changes: &[CellChange], use_color: bool) -> String {
@@ -348,14 +376,27 @@ fn format_row_diff_report(rows: &[RowChange], use_color: bool) -> String {
 
         let _ = writeln!(out, "{cyan}=== Sheet: {sheet_name} ==={reset}");
         for rc in sheet_rows {
+            // Dense contiguous rows (1..=N) render as clean positional columns; sparse rows use `COL=val`.
+            let populated: Vec<&RowCellDiff> = rc.cells.iter().collect();
+            let is_sparse = populated
+                .iter()
+                .enumerate()
+                .any(|(i, c)| c.col != (i + 1) as u32);
+
             if matches!(rc.kind, RowChangeKind::Removed | RowChangeKind::Modified) {
                 let mut line = String::new();
                 let _ = write!(line, "{red}- {:>row_w$} │{reset} ", rc.row);
-                for (c_i, cell) in rc.cells.iter().enumerate() {
+                for (c_i, cell) in populated.iter().enumerate() {
                     if c_i > 0 {
                         let _ = write!(line, "{dim} │ {reset}");
                     }
-                    let txt = format!("{}{}", cell.old_value, format_formula_suffix(&cell.old_formula));
+                    let val = escape_row_cell(&cell.old_value);
+                    let f_sfx = escape_row_cell(&format_formula_suffix(&cell.old_formula));
+                    let txt = if is_sparse {
+                        format!("{}={val}{f_sfx}", col_to_letters(cell.col))
+                    } else {
+                        format!("{val}{f_sfx}")
+                    };
                     if cell.changed {
                         let _ = write!(line, "{bold_red}{txt}{reset}");
                     } else {
@@ -367,11 +408,17 @@ fn format_row_diff_report(rows: &[RowChange], use_color: bool) -> String {
             if matches!(rc.kind, RowChangeKind::Added | RowChangeKind::Modified) {
                 let mut line = String::new();
                 let _ = write!(line, "{green}+ {:>row_w$} │{reset} ", rc.row);
-                for (c_i, cell) in rc.cells.iter().enumerate() {
+                for (c_i, cell) in populated.iter().enumerate() {
                     if c_i > 0 {
                         let _ = write!(line, "{dim} │ {reset}");
                     }
-                    let txt = format!("{}{}", cell.new_value, format_formula_suffix(&cell.new_formula));
+                    let val = escape_row_cell(&cell.new_value);
+                    let f_sfx = escape_row_cell(&format_formula_suffix(&cell.new_formula));
+                    let txt = if is_sparse {
+                        format!("{}={val}{f_sfx}", col_to_letters(cell.col))
+                    } else {
+                        format!("{val}{f_sfx}")
+                    };
                     if cell.changed {
                         let _ = write!(line, "{bold_green}{txt}{reset}");
                     } else {
@@ -449,12 +496,45 @@ mod tests {
         )]);
 
         let row_out = format_textconv(&wb, false);
-        assert!(row_out.contains("Users!R1: ID | Name"));
-        assert!(row_out.contains("Users!R2: 1 | Alice"));
+        assert!(row_out.contains("Users!R1: A=ID | B=Name"));
+        assert!(row_out.contains("Users!R2: A=1 | B=Alice"));
 
         let cell_out = format_textconv(&wb, true);
         assert!(cell_out.contains("Users!A1: ID"));
         assert!(cell_out.contains("Users!B2: Alice"));
+    }
+
+    #[test]
+    fn row_mode_stays_compact_for_sparse_rows_and_escapes_pipes() {
+        let old_wb = make_wb(vec![(
+            "Data",
+            vec![
+                (1, 1, "A1", "a | b", None),
+                (1, 100, "CV1", "far", None),
+            ],
+        )]);
+        let new_wb = make_wb(vec![(
+            "Data",
+            vec![
+                (1, 1, "A1", "a | b", None),
+                (1, 100, "CV1", "near", None),
+            ],
+        )]);
+
+        let text = format_textconv(&old_wb, false);
+        assert!(text.contains(r"Data!R1: A=a \| b | CV=far"));
+        assert!(text.lines().find(|l| l.starts_with("Data!R1:")).unwrap().len() < 40);
+
+        let report = format_diff_report(&old_wb, &new_wb, false, false);
+        assert!(report.contains(r"-  1 │ A=a \| b │ CV=far"));
+        assert!(report.contains(r"+  1 │ A=a \| b │ CV=near"));
+
+        let f_wb = make_wb(vec![(
+            "Data",
+            vec![(1, 1, "A1", "ok", Some(r#"IF(A1="a | b","x\y","z")"#))],
+        )]);
+        let f_text = format_textconv(&f_wb, false);
+        assert!(f_text.contains(r#"Data!R1: A=ok [=IF(A1="a \| b","x\\y","z")]"#));
     }
 
     #[test]
@@ -508,8 +588,8 @@ mod tests {
         ]);
 
         let row_out = format_textconv(&wb, false);
-        assert!(row_out.contains("'Q4 Sales'!R1: Rev"));
-        assert!(row_out.contains("'Bob''s!Tab'!R1: Ok"));
+        assert!(row_out.contains("'Q4 Sales'!R1: A=Rev"));
+        assert!(row_out.contains("'Bob''s!Tab'!R1: A=Ok"));
 
         let cell_out = format_textconv(&wb, true);
         assert!(cell_out.contains("'Q4 Sales'!A1: Rev"));

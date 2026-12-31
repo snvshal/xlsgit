@@ -27,7 +27,7 @@ jobs:
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting / clippy
+      - name: Run clippy
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Run unit tests

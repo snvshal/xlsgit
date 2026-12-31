@@ -28,7 +28,7 @@ pub fn init_git(global: bool) -> Result<()> {
         println!("Configured global Git diff driver for *.xlsx / *.xlsm:");
         println!("  diff.xlsx.textconv = {textconv_cmd}");
         println!("  attributes file    = {}", attrs_path.display());
-        println!("Now `git diff` and `git log -p` show cell-level diffs in every repo!");
+        println!("Now `git diff` and `git log -p` show row-paired diffs in every repo!");
     } else {
         let root = git_repo_root()?;
         let attrs_path = root.join(".gitattributes");

@@ -35,8 +35,13 @@ git diff
 git log -p
 
 # Compare two Excel files directly (row-paired by default, or --cells for cell-per-line)
+# Exits 0 if identical, 1 if cell or byte differences exist
 xlsgit diff old.xlsx new.xlsx
 xlsgit diff old.xlsx new.xlsx --cells
+
+# Convert a workbook to text (also supports --cells for legacy cell-per-line output)
+xlsgit textconv sheet.xlsx
+xlsgit textconv sheet.xlsx --cells
 
 # Watch an Excel workbook live in the terminal with change highlights
 xlsgit watch random_users.xlsx

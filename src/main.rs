@@ -84,11 +84,10 @@ fn main() -> Result<()> {
         } => {
             let old_wb = xlsx::load_workbook(&old)?;
             let new_wb = xlsx::load_workbook(&new)?;
-            let has_cell_changes = !diff::diff_workbooks(&old_wb, &new_wb).is_empty();
-            let has_byte_changes = old_wb.hash != new_wb.hash;
             let use_color = !no_color && std::io::stdout().is_terminal();
-            print!("{}", diff::format_diff_report(&old_wb, &new_wb, cells, use_color));
-            if has_cell_changes || has_byte_changes {
+            let (report, has_diff) = diff::format_diff_with_status(&old_wb, &new_wb, cells, use_color);
+            print!("{report}");
+            if has_diff {
                 std::process::exit(1);
             }
         }

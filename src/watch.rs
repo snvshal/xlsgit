@@ -826,6 +826,8 @@ fn build_diff_drawer_lines(
         return vec![Line::from(Span::styled(format!(" {msg}"), style))];
     }
 
+    let first_vis_col = visible_cols.first().map(|&(c, _)| c).unwrap_or(1);
+    let last_vis_col = visible_cols.last().map(|&(c, _)| c).unwrap_or(0);
     let mut out = Vec::new();
     for rc in diff_rows {
         let num_str = rc.row.to_string();
@@ -833,9 +835,13 @@ fn build_diff_drawer_lines(
         let label_tail = if label_pad > 0 { " " } else { "" };
         let lead_spaces = " ".repeat(label_pad.saturating_sub(1));
 
+        let offscreen_left = rc.cells.iter().any(|c| c.changed && c.col < first_vis_col);
+        let offscreen_right = rc.cells.iter().any(|c| c.changed && c.col > last_vis_col);
+
         if matches!(rc.kind, RowChangeKind::Removed | RowChangeKind::Modified) {
+            let prefix_mark = if offscreen_left { "‹" } else { "-" };
             let mut spans = vec![Span::styled(
-                format!("-{lead_spaces}{num_str}{label_tail}│"),
+                format!("{prefix_mark}{lead_spaces}{num_str}{label_tail}│"),
                 Style::default()
                     .fg(Color::Red)
                     .add_modifier(Modifier::BOLD),
@@ -881,14 +887,24 @@ fn build_diff_drawer_lines(
                 spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
             }
             if has_cols_right {
-                spans.push(Span::styled("›", Style::default().fg(Color::Cyan)));
+                if offscreen_right {
+                    spans.push(Span::styled(
+                        "›",
+                        Style::default()
+                            .fg(Color::Red)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    spans.push(Span::styled("›", Style::default().fg(Color::DarkGray)));
+                }
             }
             out.push(Line::from(spans));
         }
 
         if matches!(rc.kind, RowChangeKind::Added | RowChangeKind::Modified) {
+            let prefix_mark = if offscreen_left { "‹" } else { "+" };
             let mut spans = vec![Span::styled(
-                format!("+{lead_spaces}{num_str}{label_tail}│"),
+                format!("{prefix_mark}{lead_spaces}{num_str}{label_tail}│"),
                 Style::default()
                     .fg(Color::Green)
                     .add_modifier(Modifier::BOLD),
@@ -931,7 +947,16 @@ fn build_diff_drawer_lines(
                 spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
             }
             if has_cols_right {
-                spans.push(Span::styled("›", Style::default().fg(Color::Cyan)));
+                if offscreen_right {
+                    spans.push(Span::styled(
+                        "›",
+                        Style::default()
+                            .fg(Color::Green)
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                } else {
+                    spans.push(Span::styled("›", Style::default().fg(Color::DarkGray)));
+                }
             }
             out.push(Line::from(spans));
         }
@@ -1548,5 +1573,58 @@ fn print_plain_snapshot(path: &Path, sheet: &Sheet) {
             print!("{}|", truncate_pad(&format!(" {text}"), w));
         }
         println!();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::RowCellDiff;
+
+    #[test]
+    fn diff_drawer_marks_offscreen_changed_columns() {
+        let rc = RowChange {
+            sheet: "Users".to_string(),
+            row: 2,
+            kind: RowChangeKind::Modified,
+            cells: vec![
+                RowCellDiff {
+                    col: 1,
+                    old_value: "old".to_string(),
+                    new_value: "new".to_string(),
+                    old_formula: None,
+                    new_formula: None,
+                    changed: true,
+                },
+                RowCellDiff {
+                    col: 2,
+                    old_value: "same".to_string(),
+                    new_value: "same".to_string(),
+                    old_formula: None,
+                    new_formula: None,
+                    changed: false,
+                },
+                RowCellDiff {
+                    col: 5,
+                    old_value: "x".to_string(),
+                    new_value: "y".to_string(),
+                    old_formula: None,
+                    new_formula: None,
+                    changed: true,
+                },
+            ],
+        };
+
+        let visible_cols = [(2u32, 8usize)];
+        let lines = build_diff_drawer_lines(&[rc], &None, &visible_cols, 2, true);
+        assert_eq!(lines.len(), 2);
+
+        let old_prefix = lines[0].spans.first().unwrap().content.as_ref();
+        let new_prefix = lines[1].spans.first().unwrap().content.as_ref();
+        assert!(old_prefix.starts_with('‹'));
+        assert!(new_prefix.starts_with('‹'));
+
+        assert_eq!(lines[0].spans.last().unwrap().style.fg, Some(Color::Red));
+        assert_eq!(lines[1].spans.last().unwrap().style.fg, Some(Color::Green));
     }
 }
