@@ -20,6 +20,29 @@ enum NumFmtKind {
     DateOrTime,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MergeRange {
+    pub start_row: u32,
+    pub start_col: u32,
+    pub end_row: u32,
+    pub end_col: u32,
+}
+
+impl MergeRange {
+    pub fn contains(&self, row: u32, col: u32) -> bool {
+        row >= self.start_row
+            && row <= self.end_row
+            && col >= self.start_col
+            && col <= self.end_col
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CellStyle {
+    num_fmt: Option<NumFmtKind>,
+    fill: Option<(u8, u8, u8)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     pub col: u32,
@@ -27,12 +50,14 @@ pub struct Cell {
     pub reference: String,
     pub value: String,
     pub formula: Option<String>,
+    pub fill: Option<(u8, u8, u8)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sheet {
     pub name: String,
     pub cells: BTreeMap<(u32, u32), Cell>,
+    pub merges: Vec<MergeRange>,
     pub max_row: u32,
     pub max_col: u32,
 }
@@ -40,6 +65,10 @@ pub struct Sheet {
 impl Sheet {
     pub fn cell(&self, row: u32, col: u32) -> Option<&Cell> {
         self.cells.get(&(row, col))
+    }
+
+    pub fn merge_at(&self, row: u32, col: u32) -> Option<MergeRange> {
+        self.merges.iter().copied().find(|m| m.contains(row, col))
     }
 
     pub fn formula_count(&self) -> usize {
@@ -103,8 +132,8 @@ pub fn parse_workbook_bytes(bytes: &[u8]) -> Result<Workbook> {
         None => Vec::new(),
     };
 
-    let num_fmt_styles = match read_zip_text(&mut archive, "xl/styles.xml", &mut total_bytes)? {
-        Some(xml) => parse_num_fmt_styles(&xml)?,
+    let cell_styles = match read_zip_text(&mut archive, "xl/styles.xml", &mut total_bytes)? {
+        Some(xml) => parse_cell_styles(&xml)?,
         None => HashMap::new(),
     };
 
@@ -115,7 +144,7 @@ pub fn parse_workbook_bytes(bytes: &[u8]) -> Result<Workbook> {
         let Some(xml) = read_zip_text(&mut archive, &path, &mut total_bytes)? else {
             continue;
         };
-        let sheet = parse_worksheet(&name, &xml, &shared_strings, &num_fmt_styles, use_date_1904)?;
+        let sheet = parse_worksheet(&name, &xml, &shared_strings, &cell_styles, use_date_1904)?;
         sheets.push(sheet);
     }
 
@@ -289,28 +318,56 @@ fn parse_shared_strings(xml: &str) -> Result<Vec<String>> {
     Ok(strings)
 }
 
-fn parse_num_fmt_styles(xml: &str) -> Result<HashMap<usize, NumFmtKind>> {
+fn parse_cell_styles(xml: &str) -> Result<HashMap<usize, CellStyle>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
     let mut custom_fmts: HashMap<u32, String> = HashMap::new();
-    let mut xf_styles: HashMap<usize, NumFmtKind> = HashMap::new();
+    let mut fills: Vec<Option<(u8, u8, u8)>> = Vec::new();
+    let mut xf_styles: HashMap<usize, CellStyle> = HashMap::new();
+
+    let mut in_fills = false;
+    let mut in_fill = false;
+    let mut in_pattern_fill = false;
+    let mut cur_fill_solid = false;
+    let mut cur_fill_rgb: Option<(u8, u8, u8)> = None;
+
     let mut in_cell_xfs = false;
     let mut xf_index = 0usize;
 
     loop {
         match reader.read_event()? {
             Event::Start(e) => match e.local_name().as_ref() {
+                "fills" => in_fills = true,
+                "fill" if in_fills => {
+                    in_fill = true;
+                    in_pattern_fill = false;
+                    cur_fill_solid = false;
+                    cur_fill_rgb = None;
+                }
+                "patternFill" if in_fill => {
+                    in_pattern_fill = true;
+                    cur_fill_solid =
+                        attr_value(&e, "patternType").as_deref() == Some("solid");
+                }
+                "fgColor" if in_pattern_fill && cur_fill_solid => {
+                    if let Some(rgb_str) = attr_value(&e, "rgb") {
+                        cur_fill_rgb = parse_argb_rgb(&rgb_str);
+                    }
+                }
                 "cellXfs" => {
                     in_cell_xfs = true;
                     xf_index = 0;
                 }
                 "xf" if in_cell_xfs => {
-                    if let Some(id_str) = attr_value(&e, "numFmtId")
-                        && let Ok(id) = id_str.parse::<u32>()
-                        && let Some(kind) = classify_num_fmt(id, &custom_fmts)
-                    {
-                        xf_styles.insert(xf_index, kind);
+                    let num_fmt = attr_value(&e, "numFmtId")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .and_then(|id| classify_num_fmt(id, &custom_fmts));
+                    let fill = attr_value(&e, "fillId")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .and_then(|id| fills.get(id).copied().flatten());
+                    if num_fmt.is_some() || fill.is_some() {
+                        xf_styles.insert(xf_index, CellStyle { num_fmt, fill });
                     }
                     xf_index += 1;
                 }
@@ -318,29 +375,70 @@ fn parse_num_fmt_styles(xml: &str) -> Result<HashMap<usize, NumFmtKind>> {
                 _ => {}
             },
             Event::Empty(e) => match e.local_name().as_ref() {
+                "fill" if in_fills => {
+                    fills.push(None);
+                }
+                "fgColor" if in_pattern_fill && cur_fill_solid => {
+                    if let Some(rgb_str) = attr_value(&e, "rgb") {
+                        cur_fill_rgb = parse_argb_rgb(&rgb_str);
+                    }
+                }
                 "xf" if in_cell_xfs => {
-                    if let Some(id_str) = attr_value(&e, "numFmtId")
-                        && let Ok(id) = id_str.parse::<u32>()
-                        && let Some(kind) = classify_num_fmt(id, &custom_fmts)
-                    {
-                        xf_styles.insert(xf_index, kind);
+                    let num_fmt = attr_value(&e, "numFmtId")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .and_then(|id| classify_num_fmt(id, &custom_fmts));
+                    let fill = attr_value(&e, "fillId")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .and_then(|id| fills.get(id).copied().flatten());
+                    if num_fmt.is_some() || fill.is_some() {
+                        xf_styles.insert(xf_index, CellStyle { num_fmt, fill });
                     }
                     xf_index += 1;
                 }
                 "numFmt" => record_num_fmt(&e, &mut custom_fmts),
                 _ => {}
             },
-            Event::End(e) => {
-                if e.local_name().as_ref() == "cellXfs" {
-                    in_cell_xfs = false;
+            Event::End(e) => match e.local_name().as_ref() {
+                "patternFill" => in_pattern_fill = false,
+                "fill" if in_fill => {
+                    in_fill = false;
+                    in_pattern_fill = false;
+                    let color = if cur_fill_solid { cur_fill_rgb } else { None };
+                    fills.push(color);
                 }
-            }
+                "fills" => in_fills = false,
+                "cellXfs" => in_cell_xfs = false,
+                _ => {}
+            },
             Event::Eof => break,
             _ => {}
         }
     }
 
     Ok(xf_styles)
+}
+
+fn parse_argb_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let hex = raw.trim().trim_start_matches('#');
+    let rgb = match hex.len() {
+        8 => {
+            let alpha = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            if alpha == 0 {
+                return None;
+            }
+            &hex[2..8]
+        }
+        6 => hex,
+        _ => return None,
+    };
+    let r = u8::from_str_radix(&rgb[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&rgb[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&rgb[4..6], 16).ok()?;
+    // Treat solid white as default/no-fill so dark terminals stay readable.
+    if (r, g, b) == (255, 255, 255) {
+        return None;
+    }
+    Some((r, g, b))
 }
 
 fn record_num_fmt(e: &BytesStart<'_>, custom_fmts: &mut HashMap<u32, String>) {
@@ -602,13 +700,14 @@ fn parse_worksheet(
     name: &str,
     xml: &str,
     shared_strings: &[String],
-    num_fmt_styles: &HashMap<usize, NumFmtKind>,
+    cell_styles: &HashMap<usize, CellStyle>,
     use_date_1904: bool,
 ) -> Result<Sheet> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
 
     let mut cells: BTreeMap<(u32, u32), Cell> = BTreeMap::new();
+    let mut merges: Vec<MergeRange> = Vec::new();
     let mut max_row = 0u32;
     let mut max_col = 0u32;
 
@@ -661,6 +760,15 @@ fn parse_worksheet(
                     in_f = true;
                     has_formula = true;
                 }
+                "mergeCell" => {
+                    if let Some(r) = attr_value(&e, "ref")
+                        && let Some(m) = parse_merge_ref(&r)
+                    {
+                        max_row = max_row.max(m.end_row);
+                        max_col = max_col.max(m.end_col);
+                        merges.push(m);
+                    }
+                }
                 "is" if in_cell => in_is = true,
                 "rPh" if in_is => in_rph = true,
                 "t" if in_is && !in_rph => in_t = true,
@@ -692,6 +800,15 @@ fn parse_worksheet(
                 }
                 "f" if in_cell => {
                     has_formula = true;
+                }
+                "mergeCell" => {
+                    if let Some(r) = attr_value(&e, "ref")
+                        && let Some(m) = parse_merge_ref(&r)
+                    {
+                        max_row = max_row.max(m.end_row);
+                        max_col = max_col.max(m.end_col);
+                        merges.push(m);
+                    }
                 }
                 _ => {}
             },
@@ -755,7 +872,8 @@ fn parse_worksheet(
                             "str" | "e" => v_buf.clone(),
                             _ => {
                                 if let Some(style_idx) = cell_style
-                                    && let Some(&kind) = num_fmt_styles.get(&style_idx)
+                                    && let Some(style) = cell_styles.get(&style_idx)
+                                    && let Some(kind) = style.num_fmt
                                     && let Ok(serial) = v_buf.trim().parse::<f64>()
                                     && let Some(formatted) =
                                         format_excel_serial(serial, kind, use_date_1904)
@@ -766,6 +884,10 @@ fn parse_worksheet(
                                 }
                             }
                         };
+
+                        let fill = cell_style
+                            .and_then(|idx| cell_styles.get(&idx))
+                            .and_then(|s| s.fill);
 
                         let formula = if has_formula && !f_buf.trim().is_empty() {
                             Some(f_buf.trim().to_string())
@@ -784,6 +906,7 @@ fn parse_worksheet(
                                     reference: cell_ref.clone(),
                                     value: sanitize_single_line(&value),
                                     formula,
+                                    fill,
                                 },
                             );
                         }
@@ -799,8 +922,28 @@ fn parse_worksheet(
     Ok(Sheet {
         name: name.to_string(),
         cells,
+        merges,
         max_row,
         max_col,
+    })
+}
+
+pub fn parse_merge_ref(reference: &str) -> Option<MergeRange> {
+    let (start_s, end_s) = reference.split_once(':')?;
+    let (r1, c1) = parse_cell_ref(start_s.trim())?;
+    let (r2, c2) = parse_cell_ref(end_s.trim())?;
+    let start_row = r1.min(r2);
+    let end_row = r1.max(r2);
+    let start_col = c1.min(c2);
+    let end_col = c1.max(c2);
+    if start_row == end_row && start_col == end_col {
+        return None;
+    }
+    Some(MergeRange {
+        start_row,
+        start_col,
+        end_row,
+        end_col,
     })
 }
 
@@ -1122,6 +1265,53 @@ mod tests {
         let (sheets, is_1904) = parse_workbook_meta(xml).unwrap();
         assert!(is_1904);
         assert_eq!(sheets, vec![("Data".to_string(), "rId1".to_string())]);
+    }
+
+    #[test]
+    fn parses_merge_cells_and_solid_fill_rgb() {
+        let styles_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fills count="3">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFFFFFF"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF87CEEB"/></patternFill></fill>
+  </fills>
+  <cellXfs count="3">
+    <xf numFmtId="0" fillId="0"/>
+    <xf numFmtId="0" fillId="1"/>
+    <xf numFmtId="0" fillId="2"/>
+  </cellXfs>
+</styleSheet>"#;
+        let styles = parse_cell_styles(styles_xml).unwrap();
+        assert!(!styles.contains_key(&0));
+        assert!(!styles.contains_key(&1)); // pure white ignored
+        assert_eq!(styles.get(&2).unwrap().fill, Some((135, 206, 235)));
+
+        let sheet_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" s="2" t="inlineStr"><is><t>Banner</t></is></c>
+    </row>
+  </sheetData>
+  <mergeCells count="1">
+    <mergeCell ref="A1:L3"/>
+  </mergeCells>
+</worksheet>"#;
+        let sheet = parse_worksheet("Users", sheet_xml, &[], &styles, false).unwrap();
+        assert_eq!(sheet.merges.len(), 1);
+        assert_eq!(
+            sheet.merge_at(2, 6),
+            Some(MergeRange {
+                start_row: 1,
+                start_col: 1,
+                end_row: 3,
+                end_col: 12,
+            })
+        );
+        assert_eq!(sheet.max_row, 3);
+        assert_eq!(sheet.max_col, 12);
+        assert_eq!(sheet.cell(1, 1).unwrap().fill, Some((135, 206, 235)));
     }
 
     #[test]

@@ -473,12 +473,14 @@ mod tests {
                             reference: reference.to_string(),
                             value: value.to_string(),
                             formula: formula.map(str::to_string),
+                            fill: None,
                         },
                     );
                 }
                 Sheet {
                     name: name.to_string(),
                     cells,
+                    merges: Vec::new(),
                     max_row,
                     max_col,
                 }

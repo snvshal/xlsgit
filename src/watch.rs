@@ -442,8 +442,15 @@ fn handle_mouse(mouse: MouseEvent, state: &mut AppState) {
                         .iter()
                         .find(|&&(x1, x2, _)| mx >= x1 && mx < x2)
                 {
-                    state.cursor_row = clicked_row;
-                    state.cursor_col = clicked_col;
+                    if let Some(m) = state.workbook.sheets[state.active_sheet]
+                        .merge_at(clicked_row, clicked_col)
+                    {
+                        state.cursor_row = m.start_row;
+                        state.cursor_col = m.start_col;
+                    } else {
+                        state.cursor_row = clicked_row;
+                        state.cursor_col = clicked_col;
+                    }
                 }
             }
         }
@@ -1180,45 +1187,14 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
             row_num_style,
         )];
 
-        for &(col, w) in &visible_cols {
-            let cell = sheet.cell(row, col);
-            let mut text = cell.map(|c| c.value.as_str()).unwrap_or("").to_string();
-            let is_formula = cell.and_then(|c| c.formula.as_ref()).is_some();
-            if is_formula {
-                text.push('*');
-            }
-            let formatted = truncate_pad(&format!(" {text}"), w);
-
-            let is_highlighted = state
-                .highlights
-                .contains_key(&(sheet.name.clone(), row, col));
-            let is_cursor = row == state.cursor_row && col == state.cursor_col;
-
-            let style = if is_highlighted {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
-            } else if is_cursor {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else if row == 1 {
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else if is_formula {
-                Style::default().fg(Color::Yellow)
-            } else if row % 2 == 0 {
-                Style::default().fg(Color::White)
-            } else {
-                Style::default().fg(Color::Gray)
-            };
-
-            row_spans.push(Span::styled(formatted, style));
-            row_spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
-        }
+        row_spans.extend(build_grid_row_spans(
+            sheet,
+            row,
+            &visible_cols,
+            state.cursor_row,
+            state.cursor_col,
+            &state.highlights,
+        ));
         if cols_right > 0 {
             row_spans.push(Span::styled("›", Style::default().fg(Color::Cyan)));
         }
@@ -1471,14 +1447,156 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
     );
 }
 
+fn contrast_fg(r: u8, g: u8, b: u8) -> Color {
+    let luminance = 0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b);
+    if luminance > 140.0 {
+        Color::Rgb(15, 41, 66)
+    } else {
+        Color::White
+    }
+}
+
+fn center_or_truncate(text: &str, width: usize) -> String {
+    if text.chars().count() > width {
+        truncate_pad(text, width)
+    } else {
+        center_pad(text, width)
+    }
+}
+
+fn build_grid_row_spans(
+    sheet: &Sheet,
+    row: u32,
+    visible_cols: &[(u32, usize)],
+    cursor_row: u32,
+    cursor_col: u32,
+    highlights: &HashMap<(String, u32, u32), Instant>,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::with_capacity(visible_cols.len() * 2);
+    let mut i = 0;
+    while i < visible_cols.len() {
+        let (col, w) = visible_cols[i];
+        if let Some(m) = sheet.merge_at(row, col) {
+            let mut merged_w = w;
+            while i + 1 < visible_cols.len() && m.contains(row, visible_cols[i + 1].0) {
+                i += 1;
+                merged_w += 1 + visible_cols[i].1;
+            }
+
+            let anchor = sheet.cell(m.start_row, m.start_col);
+            let mid_row = (m.start_row + m.end_row) / 2;
+            let text = if row == mid_row {
+                let mut t = anchor.map(|c| c.value.as_str()).unwrap_or("").to_string();
+                if anchor.and_then(|c| c.formula.as_ref()).is_some() {
+                    t.push('*');
+                }
+                t
+            } else {
+                String::new()
+            };
+
+            let formatted = if text.is_empty() {
+                " ".repeat(merged_w)
+            } else {
+                center_or_truncate(&text, merged_w)
+            };
+
+            let is_highlighted =
+                highlights.contains_key(&(sheet.name.clone(), m.start_row, m.start_col));
+            let is_cursor = m.contains(cursor_row, cursor_col);
+            let is_formula = anchor.and_then(|c| c.formula.as_ref()).is_some();
+            let fill = anchor.and_then(|c| c.fill);
+
+            let style = if is_highlighted {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Green)
+                    .add_modifier(Modifier::BOLD)
+            } else if let Some((r, g, b)) = fill {
+                let mut s = Style::default()
+                    .fg(contrast_fg(r, g, b))
+                    .bg(Color::Rgb(r, g, b))
+                    .add_modifier(Modifier::BOLD);
+                if is_cursor && row == mid_row && !text.is_empty() {
+                    s = s.add_modifier(Modifier::UNDERLINED);
+                }
+                s
+            } else if is_cursor {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else if m.start_row == 1 {
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else if is_formula {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::White)
+            };
+
+            spans.push(Span::styled(formatted, style));
+            spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
+            i += 1;
+            continue;
+        }
+
+        let cell = sheet.cell(row, col);
+        let mut text = cell.map(|c| c.value.as_str()).unwrap_or("").to_string();
+        let is_formula = cell.and_then(|c| c.formula.as_ref()).is_some();
+        if is_formula {
+            text.push('*');
+        }
+        let formatted = truncate_pad(&format!(" {text}"), w);
+
+        let is_highlighted = highlights.contains_key(&(sheet.name.clone(), row, col));
+        let is_cursor = row == cursor_row && col == cursor_col;
+
+        let style = if is_highlighted {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD)
+        } else if is_cursor {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else if row == 1 {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else if is_formula {
+            Style::default().fg(Color::Yellow)
+        } else if row.is_multiple_of(2) {
+            Style::default().fg(Color::White)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+
+        spans.push(Span::styled(formatted, style));
+        spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
+        i += 1;
+    }
+    spans
+}
+
 fn compute_col_widths(sheet: &Sheet) -> Vec<usize> {
     let max_col = sheet.max_col.max(1);
     let mut widths: Vec<usize> = (1..=max_col)
         .map(|col| col_to_letters(col).len() + 2)
         .collect();
     // Single O(populated cells) pass so sparse sheets with distant cells stay fast.
+    // Skip cells that span multiple columns in a merge so banners don't bloat column A.
     for cell in sheet.cells.values() {
         if cell.col >= 1 && cell.col <= max_col {
+            if sheet
+                .merge_at(cell.row, cell.col)
+                .is_some_and(|m| m.start_col < m.end_col)
+            {
+                continue;
+            }
             let extra = if cell.formula.is_some() { 1 } else { 0 };
             let needed = (cell.value.chars().count() + 2 + extra).min(28);
             let slot = &mut widths[(cell.col - 1) as usize];
@@ -1563,7 +1681,33 @@ fn print_plain_snapshot(path: &Path, sheet: &Sheet) {
 
     for row in 1..=sheet.max_row.max(1) {
         print!("{row:>row_label_w$} |");
-        for col in 1..=sheet.max_col.max(1) {
+        let mut col = 1u32;
+        while col <= sheet.max_col.max(1) {
+            if let Some(m) = sheet.merge_at(row, col) {
+                let mut merged_w = 0usize;
+                let mut c = col;
+                while c <= m.end_col.min(sheet.max_col.max(1)) {
+                    if c > col {
+                        merged_w += 1;
+                    }
+                    merged_w += *widths.get((c - 1) as usize).unwrap_or(&8);
+                    c += 1;
+                }
+                let mid_row = (m.start_row + m.end_row) / 2;
+                let text = if row == mid_row {
+                    let anchor = sheet.cell(m.start_row, m.start_col);
+                    let mut t = anchor.map(|cell| cell.value.as_str()).unwrap_or("").to_string();
+                    if anchor.and_then(|cell| cell.formula.as_ref()).is_some() {
+                        t.push('*');
+                    }
+                    t
+                } else {
+                    String::new()
+                };
+                print!("{}|", center_or_truncate(&text, merged_w));
+                col = c;
+                continue;
+            }
             let w = *widths.get((col - 1) as usize).unwrap_or(&8);
             let cell = sheet.cell(row, col);
             let mut text = cell.map(|c| c.value.as_str()).unwrap_or("").to_string();
@@ -1571,6 +1715,7 @@ fn print_plain_snapshot(path: &Path, sheet: &Sheet) {
                 text.push('*');
             }
             print!("{}|", truncate_pad(&format!(" {text}"), w));
+            col += 1;
         }
         println!();
     }
@@ -1580,6 +1725,81 @@ fn print_plain_snapshot(path: &Path, sheet: &Sheet) {
 mod tests {
     use super::*;
     use crate::diff::RowCellDiff;
+
+    #[test]
+    fn merged_banner_renders_centered_with_fill_rgb() {
+        use crate::xlsx::{Cell, MergeRange};
+        use std::collections::BTreeMap;
+
+        let mut cells = BTreeMap::new();
+        cells.insert(
+            (1, 1),
+            Cell {
+                col: 1,
+                row: 1,
+                reference: "A1".to_string(),
+                value: "Acme Corp".to_string(),
+                formula: None,
+                fill: Some((135, 206, 235)),
+            },
+        );
+        let sheet = Sheet {
+            name: "Users".to_string(),
+            cells,
+            merges: vec![MergeRange {
+                start_row: 1,
+                start_col: 1,
+                end_row: 3,
+                end_col: 3,
+            }],
+            max_row: 3,
+            max_col: 3,
+        };
+        let visible_cols = [(1u32, 8usize), (2u32, 8usize), (3u32, 8usize)];
+        let highlights = HashMap::new();
+
+        // Top row of 3-row merge: blank fill spacer spanning all 3 cols (8+1+8+1+8 = 26)
+        let row1 = build_grid_row_spans(&sheet, 1, &visible_cols, 1, 1, &highlights);
+        assert_eq!(row1.len(), 2); // merged span + right edge separator
+        assert_eq!(row1[0].content.len(), 26);
+        assert_eq!(row1[0].content.trim(), "");
+        assert_eq!(row1[0].style.bg, Some(Color::Rgb(135, 206, 235)));
+
+        // Middle row: centered text with sky blue bg preserved even when cursor is on A1
+        let row2 = build_grid_row_spans(&sheet, 2, &visible_cols, 1, 1, &highlights);
+        assert_eq!(row2.len(), 2);
+        assert_eq!(row2[0].content.trim(), "Acme Corp");
+        assert!(row2[0].content.starts_with(' ') && row2[0].content.ends_with(' '));
+        assert_eq!(row2[0].style.bg, Some(Color::Rgb(135, 206, 235)));
+        assert_eq!(row2[0].style.fg, Some(Color::Rgb(15, 41, 66)));
+
+        // Multi-column merge anchor should not bloat column A width.
+        let widths = compute_col_widths(&sheet);
+        assert_eq!(widths[0], 3);
+
+        // Normal unmerged cells with Excel zebra fills must keep native terminal colors (no bg override).
+        let mut normal_cells = BTreeMap::new();
+        normal_cells.insert(
+            (4, 1),
+            Cell {
+                col: 1,
+                row: 4,
+                reference: "A4".to_string(),
+                value: "1".to_string(),
+                formula: None,
+                fill: Some((242, 245, 249)),
+            },
+        );
+        let normal_sheet = Sheet {
+            name: "Users".to_string(),
+            cells: normal_cells,
+            merges: Vec::new(),
+            max_row: 4,
+            max_col: 1,
+        };
+        let row4 = build_grid_row_spans(&normal_sheet, 4, &[(1u32, 6usize)], 1, 1, &highlights);
+        assert_eq!(row4[0].style.bg, None);
+    }
 
     #[test]
     fn diff_drawer_marks_offscreen_changed_columns() {
