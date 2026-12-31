@@ -136,3 +136,38 @@ fn run_git(args: &[&str]) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn ensure_lines_is_idempotent_and_preserves_existing() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!("xlsgit_test_attrs_{nanos}"));
+        fs::write(&tmp, "*.png binary").unwrap();
+
+        ensure_lines(&tmp, ATTR_LINES).unwrap();
+        let first = fs::read_to_string(&tmp).unwrap();
+        assert_eq!(first, "*.png binary\n*.xlsx diff=xlsx\n*.xlsm diff=xlsx\n");
+
+        // Second call must not duplicate any line.
+        ensure_lines(&tmp, ATTR_LINES).unwrap();
+        let second = fs::read_to_string(&tmp).unwrap();
+        assert_eq!(second, first);
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn expand_tilde_leaves_absolute_paths_untouched() {
+        assert_eq!(
+            expand_tilde("/etc/gitattributes"),
+            PathBuf::from("/etc/gitattributes")
+        );
+    }
+}

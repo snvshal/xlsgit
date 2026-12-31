@@ -1,13 +1,16 @@
-use crate::diff::diff_workbooks;
+use crate::diff::{RowChange, RowChangeKind, diff_workbook_rows, diff_workbooks};
 use crate::xlsx::{Sheet, Workbook, col_to_letters, load_workbook, parse_workbook_bytes, read_file_bytes_non_locking};
 use anyhow::{Result, bail};
 use chrono::Local;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
-use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
@@ -18,7 +21,18 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
-type DiffResult = (u64, String, Vec<(String, Color)>);
+type DiffResult = (u64, String, Vec<RowChange>, Option<(String, Color)>);
+
+#[derive(Default)]
+struct UiHitMap {
+    tab_rects: Vec<(u16, u16, usize)>,
+    grid_area: Rect,
+    grid_data_y: u16,
+    grid_first_row: u32,
+    grid_last_row: u32,
+    grid_cols: Vec<(u16, u16, u32)>,
+    drawer_area: Option<Rect>,
+}
 
 struct AppState {
     file_name: String,
@@ -39,9 +53,13 @@ struct AppState {
     show_diff: bool,
     diff_scroll: usize,
     diff_label: String,
-    diff_lines: Vec<(String, Color)>,
+    diff_sheet: Option<String>,
+    diff_rows: Vec<RowChange>,
+    diff_message: Option<(String, Color)>,
     diff_gen: u64,
     diff_rx: Option<Receiver<DiffResult>>,
+    col_widths_cache: Vec<Vec<usize>>,
+    hit_map: UiHitMap,
     highlight_duration: Duration,
     last_mtime: Option<SystemTime>,
     last_len: u64,
@@ -77,6 +95,7 @@ pub fn run_watch(
 
     let status_msg = "Watching".to_string();
 
+    let col_widths_cache = workbook.sheets.iter().map(compute_col_widths).collect();
     let mut state = AppState {
         file_name,
         file_path: path.to_path_buf(),
@@ -96,9 +115,13 @@ pub fn run_watch(
         show_diff: false,
         diff_scroll: 0,
         diff_label: String::new(),
-        diff_lines: Vec::new(),
+        diff_sheet: None,
+        diff_rows: Vec::new(),
+        diff_message: None,
         diff_gen: 0,
         diff_rx: None,
+        col_widths_cache,
+        hit_map: UiHitMap::default(),
         highlight_duration: Duration::from_secs(highlight_secs),
         last_mtime: meta.as_ref().and_then(|m| m.modified().ok()),
         last_len: meta.as_ref().map(|m| m.len()).unwrap_or(0),
@@ -107,19 +130,20 @@ pub fn run_watch(
     struct TerminalGuard;
     impl Drop for TerminalGuard {
         fn drop(&mut self) {
-            let _ = disable_raw_mode();
             let _ = execute!(
                 io::stdout(),
+                DisableMouseCapture,
                 LeaveAlternateScreen,
                 ratatui::crossterm::cursor::Show
             );
+            let _ = disable_raw_mode();
         }
     }
 
     enable_raw_mode()?;
     let _guard = TerminalGuard;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -170,11 +194,12 @@ fn run_event_loop(
         }
 
         if let Some(rx) = &state.diff_rx
-            && let Ok((gen_id, label, lines)) = rx.try_recv()
+            && let Ok((gen_id, label, rows, message)) = rx.try_recv()
             && gen_id == state.diff_gen
         {
             state.diff_label = label;
-            state.diff_lines = lines;
+            state.diff_rows = rows;
+            state.diff_message = message;
             state.diff_rx = None;
         }
 
@@ -184,25 +209,28 @@ fn run_event_loop(
             .saturating_sub(last_poll.elapsed())
             .max(Duration::from_millis(30));
 
-        if event::poll(timeout)?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            if key.code == KeyCode::Char('q')
-                || (key.code == KeyCode::Char('c')
-                    && key.modifiers.contains(KeyModifiers::CONTROL))
-            {
-                break;
-            }
-            if key.code == KeyCode::Esc {
-                if state.show_logs || state.show_diff {
-                    state.show_logs = false;
-                    state.show_diff = false;
-                    continue;
+        if event::poll(timeout)? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if key.code == KeyCode::Char('q')
+                        || (key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL))
+                    {
+                        break;
+                    }
+                    if key.code == KeyCode::Esc {
+                        if state.show_logs || state.show_diff {
+                            state.show_logs = false;
+                            state.show_diff = false;
+                            continue;
+                        }
+                        break;
+                    }
+                    handle_key(key.code, key.modifiers, state);
                 }
-                break;
+                Event::Mouse(mouse) => handle_mouse(mouse, state),
+                _ => {}
             }
-            handle_key(key.code, key.modifiers, state);
         }
 
         if last_poll.elapsed() >= poll_interval {
@@ -369,6 +397,111 @@ fn handle_key(code: KeyCode, modifiers: KeyModifiers, state: &mut AppState) {
     }
 }
 
+fn rect_contains(rect: Rect, x: u16, y: u16) -> bool {
+    x >= rect.x
+        && x < rect.x.saturating_add(rect.width)
+        && y >= rect.y
+        && y < rect.y.saturating_add(rect.height)
+}
+
+fn handle_mouse(mouse: MouseEvent, state: &mut AppState) {
+    let (mx, my) = (mouse.column, mouse.row);
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            // 1. Click a sheet tab along row 0
+            if my == 0 {
+                if let Some(&(_, _, idx)) = state
+                    .hit_map
+                    .tab_rects
+                    .iter()
+                    .find(|&&(x1, x2, _)| mx >= x1 && mx < x2)
+                    && idx < state.workbook.sheets.len()
+                    && idx != state.active_sheet
+                {
+                    state.active_sheet = idx;
+                    state.cursor_row = 1;
+                    state.cursor_col = 1;
+                    state.scroll_row = 1;
+                    state.scroll_col = 1;
+                    if state.show_diff {
+                        state.diff_scroll = 0;
+                        refresh_git_diff(state);
+                    }
+                }
+                return;
+            }
+
+            // 2. Click a spreadsheet cell inside the grid
+            if rect_contains(state.hit_map.grid_area, mx, my) && my >= state.hit_map.grid_data_y {
+                let row_offset = (my - state.hit_map.grid_data_y) as u32;
+                let clicked_row = state.hit_map.grid_first_row + row_offset;
+                if clicked_row <= state.hit_map.grid_last_row
+                    && let Some(&(_, _, clicked_col)) = state
+                        .hit_map
+                        .grid_cols
+                        .iter()
+                        .find(|&&(x1, x2, _)| mx >= x1 && mx < x2)
+                {
+                    state.cursor_row = clicked_row;
+                    state.cursor_col = clicked_col;
+                }
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            if let Some(d_area) = state.hit_map.drawer_area
+                && rect_contains(d_area, mx, my)
+            {
+                if state.show_diff {
+                    state.diff_scroll = state.diff_scroll.saturating_sub(1);
+                } else if state.show_logs {
+                    state.log_scroll = state.log_scroll.saturating_sub(1);
+                }
+            } else if rect_contains(state.hit_map.grid_area, mx, my) {
+                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                    state.cursor_col = state.cursor_col.saturating_sub(1).max(1);
+                    if state.cursor_col < state.scroll_col {
+                        state.scroll_col = state.cursor_col;
+                    }
+                } else {
+                    state.cursor_row = state.cursor_row.saturating_sub(3).max(1);
+                    if state.cursor_row < state.scroll_row {
+                        state.scroll_row = state.cursor_row;
+                    }
+                }
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if let Some(d_area) = state.hit_map.drawer_area
+                && rect_contains(d_area, mx, my)
+            {
+                if state.show_diff {
+                    state.diff_scroll = state.diff_scroll.saturating_add(1);
+                } else if state.show_logs {
+                    state.log_scroll = state.log_scroll.saturating_add(1);
+                }
+            } else if rect_contains(state.hit_map.grid_area, mx, my) {
+                let sheet = &state.workbook.sheets[state.active_sheet];
+                if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                    state.cursor_col = (state.cursor_col + 1).min(sheet.max_col.max(1));
+                } else {
+                    state.cursor_row = (state.cursor_row + 3).min(sheet.max_row.max(1));
+                }
+            }
+        }
+        MouseEventKind::ScrollLeft if rect_contains(state.hit_map.grid_area, mx, my) => {
+            state.cursor_col = state.cursor_col.saturating_sub(1).max(1);
+            if state.cursor_col < state.scroll_col {
+                state.scroll_col = state.cursor_col;
+            }
+        }
+        MouseEventKind::ScrollRight if rect_contains(state.hit_map.grid_area, mx, my) => {
+            let max_col = state.workbook.sheets[state.active_sheet].max_col.max(1);
+            state.cursor_col = (state.cursor_col + 1).min(max_col);
+        }
+        _ => {}
+    }
+}
+
 fn copy_to_clipboard(text: &str) -> Result<()> {
     use std::io::Write;
     use std::process::{Command, Stdio};
@@ -501,18 +634,31 @@ fn poll_for_updates(path: &Path, state: &mut AppState) {
         state.log_scroll = 0;
         state.status_msg = format!("Updated {} cell(s) at {ts}", changes.len());
 
-        // Jump to the changed sheet if user isn't currently on it.
-        if let Some(idx) = first_changed_sheet {
+        // Jump to the first changed sheet only if the user's active sheet did not change.
+        let active_name = &state.workbook.sheets[state.active_sheet].name;
+        let active_changed = changes.iter().any(|ch| ch.sheet == *active_name);
+        if !active_changed
+            && let Some(idx) = first_changed_sheet
+        {
             state.active_sheet = idx;
         }
     } else {
         state.status_msg = format!("File saved (no cell value changes) at {ts}");
     }
 
+    state.col_widths_cache = new_wb.sheets.iter().map(compute_col_widths).collect();
     state.workbook = new_wb;
     if state.active_sheet >= state.workbook.sheets.len() {
         state.active_sheet = 0;
     }
+    // Clamp cursor & scroll position immediately if the active sheet shrank.
+    let active = &state.workbook.sheets[state.active_sheet];
+    let max_row = active.max_row.max(1);
+    let max_col = active.max_col.max(1);
+    state.cursor_row = state.cursor_row.min(max_row).max(1);
+    state.cursor_col = state.cursor_col.min(max_col).max(1);
+    state.scroll_row = state.scroll_row.min(state.cursor_row).max(1);
+    state.scroll_col = state.scroll_col.min(state.cursor_col).max(1);
     if state.show_diff {
         refresh_git_diff(state);
     }
@@ -528,10 +674,14 @@ fn refresh_git_diff(state: &mut AppState) {
     state.diff_gen = state.diff_gen.wrapping_add(1);
     let gen_id = state.diff_gen;
     state.diff_label = format!("Diff: {active_sheet_name} (loading...)");
-    if state.diff_lines.is_empty() {
-        state
-            .diff_lines
-            .push(("Loading diff...".to_string(), Color::DarkGray));
+
+    // Clear stale rows immediately when switching sheets; keep them during same-sheet live refresh.
+    if state.diff_sheet.as_deref() != Some(active_sheet_name.as_str()) {
+        state.diff_rows.clear();
+        state.diff_message = Some(("Loading diff...".to_string(), Color::DarkGray));
+        state.diff_sheet = Some(active_sheet_name.clone());
+    } else if state.diff_rows.is_empty() && state.diff_message.is_none() {
+        state.diff_message = Some(("Loading diff...".to_string(), Color::DarkGray));
     }
 
     let file_path = state.file_path.clone();
@@ -541,8 +691,8 @@ fn refresh_git_diff(state: &mut AppState) {
     state.diff_rx = Some(rx);
 
     std::thread::spawn(move || {
-        let (label, lines) = compute_git_diff(&file_path, &file_name, &active_sheet_name, &new_wb);
-        let _ = tx.send((gen_id, label, lines));
+        let (label, rows, msg) = compute_git_diff(&file_path, &file_name, &active_sheet_name, &new_wb);
+        let _ = tx.send((gen_id, label, rows, msg));
     });
 }
 
@@ -551,7 +701,7 @@ fn compute_git_diff(
     file_name: &str,
     active_sheet_name: &str,
     new_wb: &Workbook,
-) -> (String, Vec<(String, Color)>) {
+) -> (String, Vec<RowChange>, Option<(String, Color)>) {
     let abs_path = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
     let parent = abs_path.parent().unwrap_or_else(|| Path::new("."));
 
@@ -563,14 +713,16 @@ fn compute_git_diff(
     else {
         return (
             format!("Diff: {active_sheet_name}"),
-            vec![("Git is not available on PATH.".to_string(), Color::DarkGray)],
+            Vec::new(),
+            Some(("Git is not available on PATH.".to_string(), Color::DarkGray)),
         );
     };
 
     if !root_out.status.success() {
         return (
             format!("Diff: {active_sheet_name}"),
-            vec![("Not inside a Git repository.".to_string(), Color::DarkGray)],
+            Vec::new(),
+            Some(("Not inside a Git repository.".to_string(), Color::DarkGray)),
         );
     }
 
@@ -610,73 +762,181 @@ fn compute_git_diff(
     let Ok(out) = show_out else {
         return (
             format!("Diff: {active_sheet_name}"),
-            vec![("Failed to read previous version from Git.".to_string(), Color::DarkGray)],
+            Vec::new(),
+            Some(("Failed to read previous version from Git.".to_string(), Color::DarkGray)),
         );
     };
 
     if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if stderr.is_empty() {
+            "File is not tracked in Git yet (run `git add`).".to_string()
+        } else {
+            format!("File not in Git ({source}): {stderr}")
+        };
         return (
             format!("Diff: {active_sheet_name}"),
-            vec![("File is not tracked in Git yet (run `git add`).".to_string(), Color::DarkGray)],
+            Vec::new(),
+            Some((msg, Color::DarkGray)),
         );
     }
 
     let Ok(old_wb) = parse_workbook_bytes(&out.stdout) else {
         return (
             format!("Diff: {active_sheet_name} vs {source}"),
-            vec![("Could not parse previous workbook from Git.".to_string(), Color::Red)],
+            Vec::new(),
+            Some(("Could not parse previous workbook from Git.".to_string(), Color::Red)),
         );
     };
 
-    let all_changes = diff_workbooks(&old_wb, new_wb);
-    let sheet_changes: Vec<_> = all_changes
+    let sheet_rows: Vec<RowChange> = diff_workbook_rows(&old_wb, new_wb)
         .into_iter()
-        .filter(|c| c.sheet == active_sheet_name)
+        .filter(|r| r.sheet == active_sheet_name)
         .collect();
 
     let label = format!("Diff: {active_sheet_name} vs {source}");
-    if sheet_changes.is_empty() {
+    if sheet_rows.is_empty() {
         return (
             label,
-            vec![(format!("No changes vs {source} on {active_sheet_name}."), Color::DarkGray)],
+            Vec::new(),
+            Some((format!("No changes vs {source} on {active_sheet_name}."), Color::DarkGray)),
         );
     }
 
-    let sheet_prefix = if active_sheet_name.contains(' ')
-        || active_sheet_name.contains('!')
-        || active_sheet_name.contains('\'')
-    {
-        format!("'{}'", active_sheet_name.replace('\'', "''"))
-    } else {
-        active_sheet_name.to_string()
-    };
+    (format!("{label} ({} rows)", sheet_rows.len()), sheet_rows, None)
+}
 
-    let mut lines = Vec::new();
-    for ch in sheet_changes {
-        if !ch.old_value.is_empty() || ch.old_formula.is_some() {
-            let f_sfx = match &ch.old_formula {
-                Some(f) if !f.is_empty() => format!(" [={f}]"),
-                Some(_) => " [=<shared>]".to_string(),
-                None => String::new(),
-            };
-            lines.push((
-                format!("- {sheet_prefix}!{}: {}{f_sfx}", ch.reference, ch.old_value),
-                Color::Red,
-            ));
+fn build_diff_drawer_lines(
+    diff_rows: &[RowChange],
+    diff_message: &Option<(String, Color)>,
+    visible_cols: &[(u32, usize)],
+    row_label_w: usize,
+    has_cols_right: bool,
+) -> Vec<Line<'static>> {
+    if let Some((msg, color)) = diff_message
+        && diff_rows.is_empty()
+    {
+        let style = if *color == Color::DarkGray {
+            Style::default()
+                .fg(*color)
+                .add_modifier(Modifier::ITALIC)
+        } else {
+            Style::default().fg(*color)
+        };
+        return vec![Line::from(Span::styled(format!(" {msg}"), style))];
+    }
+
+    let mut out = Vec::new();
+    for rc in diff_rows {
+        let num_str = rc.row.to_string();
+        let label_pad = row_label_w.saturating_sub(num_str.len());
+        let label_tail = if label_pad > 0 { " " } else { "" };
+        let lead_spaces = " ".repeat(label_pad.saturating_sub(1));
+
+        if matches!(rc.kind, RowChangeKind::Removed | RowChangeKind::Modified) {
+            let mut spans = vec![Span::styled(
+                format!("-{lead_spaces}{num_str}{label_tail}│"),
+                Style::default()
+                    .fg(Color::Red)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            for &(col, w) in visible_cols {
+                let cell = rc.cell(col);
+                let (mut text, changed, formula_changed, formula_opt) = match cell {
+                    Some(c) => (
+                        c.old_value.clone(),
+                        c.changed,
+                        c.old_formula != c.new_formula,
+                        c.old_formula.as_deref(),
+                    ),
+                    None => (String::new(), false, false, None),
+                };
+                // Show formula text explicitly when the formula itself changed; otherwise compact `*`.
+                // If only the formula changed (cached value identical), lead with the formula so
+                // narrow columns don't truncate the actual diff away.
+                if formula_changed {
+                    let value_unchanged = cell.is_some_and(|c| c.old_value == c.new_value);
+                    let f_txt = match formula_opt {
+                        Some("") => "=<shared>".to_string(),
+                        Some(f) => format!("={f}"),
+                        None => "[no formula]".to_string(),
+                    };
+                    text = if value_unchanged {
+                        f_txt
+                    } else {
+                        format!("{text} [{f_txt}]")
+                    };
+                } else if formula_opt.is_some() {
+                    text.push('*');
+                }
+                let formatted = truncate_pad(&format!(" {text}"), w);
+                let style = if changed {
+                    Style::default()
+                        .fg(Color::Red)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                spans.push(Span::styled(formatted, style));
+                spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
+            }
+            if has_cols_right {
+                spans.push(Span::styled("›", Style::default().fg(Color::Cyan)));
+            }
+            out.push(Line::from(spans));
         }
-        if !ch.new_value.is_empty() || ch.new_formula.is_some() {
-            let f_sfx = match &ch.new_formula {
-                Some(f) if !f.is_empty() => format!(" [={f}]"),
-                Some(_) => " [=<shared>]".to_string(),
-                None => String::new(),
-            };
-            lines.push((
-                format!("+ {sheet_prefix}!{}: {}{f_sfx}", ch.reference, ch.new_value),
-                Color::Green,
-            ));
+
+        if matches!(rc.kind, RowChangeKind::Added | RowChangeKind::Modified) {
+            let mut spans = vec![Span::styled(
+                format!("+{lead_spaces}{num_str}{label_tail}│"),
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )];
+            for &(col, w) in visible_cols {
+                let cell = rc.cell(col);
+                let (mut text, changed, formula_changed, formula_opt) = match cell {
+                    Some(c) => (
+                        c.new_value.clone(),
+                        c.changed,
+                        c.old_formula != c.new_formula,
+                        c.new_formula.as_deref(),
+                    ),
+                    None => (String::new(), false, false, None),
+                };
+                if formula_changed {
+                    let value_unchanged = cell.is_some_and(|c| c.old_value == c.new_value);
+                    let f_txt = match formula_opt {
+                        Some("") => "=<shared>".to_string(),
+                        Some(f) => format!("={f}"),
+                        None => "[no formula]".to_string(),
+                    };
+                    text = if value_unchanged {
+                        f_txt
+                    } else {
+                        format!("{text} [{f_txt}]")
+                    };
+                } else if formula_opt.is_some() {
+                    text.push('*');
+                }
+                let formatted = truncate_pad(&format!(" {text}"), w);
+                let style = if changed {
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                spans.push(Span::styled(formatted, style));
+                spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
+            }
+            if has_cols_right {
+                spans.push(Span::styled("›", Style::default().fg(Color::Cyan)));
+            }
+            out.push(Line::from(spans));
         }
     }
-    (label, lines)
+    out
 }
 
 fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
@@ -711,13 +971,18 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
     let max_col = sheet.max_col.max(1);
 
     // 1. Minimal 1-line top bar (filename + sheet tabs + size/time)
+    let file_label = format!(" {} ", state.file_name);
+    let sep_label = "│ ";
+    let mut tab_x = (file_label.chars().count() + sep_label.chars().count()) as u16;
+    let mut tab_rects = Vec::with_capacity(state.workbook.sheets.len());
+
     let mut top_left_spans = vec![Span::styled(
-        format!(" {} ", state.file_name),
+        file_label,
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD),
     )];
-    top_left_spans.push(Span::styled("│ ", Style::default().fg(Color::DarkGray)));
+    top_left_spans.push(Span::styled(sep_label, Style::default().fg(Color::DarkGray)));
     for (idx, s) in state.workbook.sheets.iter().enumerate() {
         let style = if idx == state.active_sheet {
             Style::default()
@@ -726,9 +991,13 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
         } else {
             Style::default().fg(Color::DarkGray)
         };
+        let w = s.name.chars().count() as u16;
+        tab_rects.push((tab_x, tab_x.saturating_add(w), idx));
+        tab_x = tab_x.saturating_add(w + 2);
         top_left_spans.push(Span::styled(s.name.clone(), style));
         top_left_spans.push(Span::raw("  "));
     }
+    state.hit_map.tab_rects = tab_rects;
 
     let top_right_text = format!("{max_row}r × {max_col}c · {} ", state.last_updated);
     let top_bar_chunks = Layout::default()
@@ -803,11 +1072,18 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
     }
 
     let row_label_w = max_row.to_string().len().max(2);
-    let col_widths = compute_col_widths(sheet);
+    let fallback_widths;
+    let col_widths: &[usize] = match state.col_widths_cache.get(state.active_sheet) {
+        Some(w) => w.as_slice(),
+        None => {
+            fallback_widths = compute_col_widths(sheet);
+            &fallback_widths
+        }
+    };
 
     // Reserve 2 chars on the right for the subtle `›` overflow cue.
     let col_fit_w = inner_w.saturating_sub(2);
-    ensure_cursor_col_visible(&mut state.scroll_col, state.cursor_col, &col_widths, col_fit_w, row_label_w);
+    ensure_cursor_col_visible(&mut state.scroll_col, state.cursor_col, col_widths, col_fit_w, row_label_w);
 
     let mut visible_cols: Vec<(u32, usize)> = Vec::new();
     let mut used_w = row_label_w + 3;
@@ -850,6 +1126,21 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
         .min(max_row);
     let rows_above = state.scroll_row.saturating_sub(1);
     let rows_below = max_row.saturating_sub(end_row);
+
+    // Record exact grid cell & drawer coordinates for mouse click/scroll hit-testing.
+    let mut col_x = grid_area.x.saturating_add(1).saturating_add(row_label_w as u16 + 2);
+    let mut grid_cols = Vec::with_capacity(visible_cols.len());
+    for &(col, w) in &visible_cols {
+        let span_w = w as u16;
+        grid_cols.push((col_x, col_x.saturating_add(span_w), col));
+        col_x = col_x.saturating_add(span_w + 1);
+    }
+    state.hit_map.grid_area = grid_area;
+    state.hit_map.grid_data_y = grid_area.y.saturating_add(2);
+    state.hit_map.grid_first_row = state.scroll_row;
+    state.hit_map.grid_last_row = end_row;
+    state.hit_map.grid_cols = grid_cols;
+    state.hit_map.drawer_area = if drawer_open { Some(chunks[3]) } else { None };
 
     for row in state.scroll_row..=end_row {
         let row_num_style = if row == state.cursor_row {
@@ -1002,29 +1293,25 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
         );
     }
 
-    // 4. Toggleable scrollable drawer: Logs (`l`) or Git Diff (`d`)
+    // 4. Toggleable scrollable drawer: Logs (`l`) or row-paired Git Diff (`d`)
     if state.show_diff {
-        let total = state.diff_lines.len();
+        let diff_lines = build_diff_drawer_lines(
+            &state.diff_rows,
+            &state.diff_message,
+            &visible_cols,
+            row_label_w,
+            cols_right > 0,
+        );
+        let total = diff_lines.len();
         let max_scroll = total.saturating_sub(drawer_body_rows);
         if state.diff_scroll > max_scroll {
             state.diff_scroll = max_scroll;
         }
 
-        let lines: Vec<Line<'_>> = state
-            .diff_lines
-            .iter()
+        let lines: Vec<Line<'_>> = diff_lines
+            .into_iter()
             .skip(state.diff_scroll)
             .take(drawer_body_rows)
-            .map(|(text, color)| {
-                let style = if *color == Color::DarkGray {
-                    Style::default()
-                        .fg(*color)
-                        .add_modifier(Modifier::ITALIC)
-                } else {
-                    Style::default().fg(*color)
-                };
-                Line::from(Span::styled(format!(" {text}"), style))
-            })
             .collect();
 
         let title = if total > drawer_body_rows {
@@ -1161,16 +1448,19 @@ fn draw_ui(f: &mut ratatui::Frame<'_>, state: &mut AppState) {
 
 fn compute_col_widths(sheet: &Sheet) -> Vec<usize> {
     let max_col = sheet.max_col.max(1);
-    let mut widths = Vec::with_capacity(max_col as usize);
-    for col in 1..=max_col {
-        let mut w = col_to_letters(col).len() + 2;
-        for row in 1..=sheet.max_row {
-            if let Some(cell) = sheet.cell(row, col) {
-                let extra = if cell.formula.is_some() { 1 } else { 0 };
-                w = w.max(cell.value.chars().count() + 2 + extra);
+    let mut widths: Vec<usize> = (1..=max_col)
+        .map(|col| col_to_letters(col).len() + 2)
+        .collect();
+    // Single O(populated cells) pass so sparse sheets with distant cells stay fast.
+    for cell in sheet.cells.values() {
+        if cell.col >= 1 && cell.col <= max_col {
+            let extra = if cell.formula.is_some() { 1 } else { 0 };
+            let needed = (cell.value.chars().count() + 2 + extra).min(28);
+            let slot = &mut widths[(cell.col - 1) as usize];
+            if needed > *slot {
+                *slot = needed;
             }
         }
-        widths.push(w.min(28));
     }
     widths
 }

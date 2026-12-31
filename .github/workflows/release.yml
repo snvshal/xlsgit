@@ -56,8 +56,8 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/xlsgit" README.md dist/
-          tar -C dist -czf "xlsgit-${{ matrix.target }}.tar.gz" xlsgit README.md
+          cp "target/${{ matrix.target }}/release/xlsgit" README.md LICENSE dist/
+          tar -C dist -czf "xlsgit-${{ matrix.target }}.tar.gz" xlsgit README.md LICENSE
 
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
@@ -66,6 +66,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/xlsgit.exe" dist/
           Copy-Item README.md dist/
+          Copy-Item LICENSE dist/
           Compress-Archive -Path dist/* -DestinationPath "xlsgit-${{ matrix.target }}.zip" -Force
 
       - name: Upload artifact

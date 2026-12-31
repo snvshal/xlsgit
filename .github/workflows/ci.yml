@@ -27,8 +27,23 @@ jobs:
       - name: Cache cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting / clippy
+        run: cargo clippy --all-targets -- -D warnings
+
       - name: Run unit tests
         run: cargo test --locked
 
       - name: Build release binary
         run: cargo build --release --locked
+
+      - name: Check installer syntax (Unix)
+        if: runner.os != 'Windows'
+        run: sh -n install.sh
+
+      - name: Check installer syntax (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null; $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }

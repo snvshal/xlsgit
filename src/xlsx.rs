@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{Duration, NaiveDate};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -86,26 +86,30 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
     out
 }
 
+const MAX_XML_ENTRY_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB per XML entry
+const MAX_XML_TOTAL_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB per workbook
+
 pub fn parse_workbook_bytes(bytes: &[u8]) -> Result<Workbook> {
     let hash = hash_bytes(bytes);
     let cursor = Cursor::new(bytes);
     let mut archive = ZipArchive::new(cursor).context("Not a valid .xlsx/.xlsm ZIP archive")?;
+    let mut total_bytes = 0u64;
 
-    let shared_strings = match read_zip_text(&mut archive, "xl/sharedStrings.xml")? {
+    let shared_strings = match read_zip_text(&mut archive, "xl/sharedStrings.xml", &mut total_bytes)? {
         Some(xml) => parse_shared_strings(&xml)?,
         None => Vec::new(),
     };
 
-    let num_fmt_styles = match read_zip_text(&mut archive, "xl/styles.xml")? {
+    let num_fmt_styles = match read_zip_text(&mut archive, "xl/styles.xml", &mut total_bytes)? {
         Some(xml) => parse_num_fmt_styles(&xml)?,
         None => HashMap::new(),
     };
 
-    let (sheet_refs, use_date_1904) = resolve_workbook_meta(&mut archive)?;
+    let (sheet_refs, use_date_1904) = resolve_workbook_meta(&mut archive, &mut total_bytes)?;
     let mut sheets = Vec::new();
 
     for (name, path) in sheet_refs {
-        let Some(xml) = read_zip_text(&mut archive, &path)? else {
+        let Some(xml) = read_zip_text(&mut archive, &path, &mut total_bytes)? else {
             continue;
         };
         let sheet = parse_worksheet(&name, &xml, &shared_strings, &num_fmt_styles, use_date_1904)?;
@@ -115,7 +119,11 @@ pub fn parse_workbook_bytes(bytes: &[u8]) -> Result<Workbook> {
     Ok(Workbook { sheets, hash })
 }
 
-fn read_zip_text(archive: &mut ZipArchive<Cursor<&[u8]>>, entry_path: &str) -> Result<Option<String>> {
+fn read_zip_text(
+    archive: &mut ZipArchive<Cursor<&[u8]>>,
+    entry_path: &str,
+    total_bytes: &mut u64,
+) -> Result<Option<String>> {
     let normalized = entry_path.trim_start_matches('/').replace('\\', "/");
 
     let resolved = if archive.by_name(&normalized).is_ok() {
@@ -132,9 +140,25 @@ fn read_zip_text(archive: &mut ZipArchive<Cursor<&[u8]>>, entry_path: &str) -> R
         return Ok(None);
     };
 
-    let mut entry = archive.by_name(&name)?;
+    let remaining = MAX_XML_TOTAL_BYTES.saturating_sub(*total_bytes);
+    let cap = MAX_XML_ENTRY_BYTES.min(remaining);
+    if cap == 0 {
+        bail!("Workbook XML exceeds total decompressed size limit ({MAX_XML_TOTAL_BYTES} bytes)");
+    }
+
+    let entry = archive.by_name(&name)?;
+    let mut limited = entry.take(cap + 1);
     let mut text = String::new();
-    entry.read_to_string(&mut text)?;
+    limited
+        .read_to_string(&mut text)
+        .with_context(|| format!("Failed to read XML entry '{name}'"))?;
+    let read_len = text.len() as u64;
+    if read_len > cap {
+        bail!(
+            "XML entry '{name}' exceeds decompressed size limit (cap: {cap} bytes, possible zip bomb)"
+        );
+    }
+    *total_bytes = total_bytes.saturating_add(read_len);
     Ok(Some(text))
 }
 
@@ -310,7 +334,7 @@ fn record_num_fmt(e: &BytesStart<'_>, custom_fmts: &mut HashMap<u32, String>) {
 
 fn classify_num_fmt(id: u32, custom_fmts: &HashMap<u32, String>) -> Option<NumFmtKind> {
     match id {
-        14..=17 => return Some(NumFmtKind::Date),
+        14..=17 | 27..=36 | 50..=58 => return Some(NumFmtKind::Date),
         46 => return Some(NumFmtKind::Duration),
         18..=21 | 45 | 47 => return Some(NumFmtKind::Time),
         22 => return Some(NumFmtKind::DateTime),
@@ -463,9 +487,10 @@ fn normalize_zip_path(base_dir: &str, target: &str) -> String {
 
 fn resolve_workbook_meta(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
+    total_bytes: &mut u64,
 ) -> Result<(Vec<(String, String)>, bool)> {
-    let wb_xml = read_zip_text(archive, "xl/workbook.xml")?;
-    let rels_xml = read_zip_text(archive, "xl/_rels/workbook.xml.rels")?;
+    let wb_xml = read_zip_text(archive, "xl/workbook.xml", total_bytes)?;
+    let rels_xml = read_zip_text(archive, "xl/_rels/workbook.xml.rels", total_bytes)?;
 
     if let (Some(wb_xml), Some(rels_xml)) = (wb_xml, rels_xml) {
         let rels = parse_rels(&rels_xml)?;
@@ -559,8 +584,11 @@ fn parse_worksheet(
     let mut in_v = false;
     let mut in_f = false;
     let mut in_is = false;
+    let mut in_rph = false;
     let mut in_t = false;
 
+    let mut cur_row = 0u32;
+    let mut next_col = 1u32;
     let mut cell_ref = String::new();
     let mut cell_type = String::new();
     let mut cell_style: Option<usize> = None;
@@ -572,9 +600,23 @@ fn parse_worksheet(
     loop {
         match reader.read_event()? {
             Event::Start(e) => match e.local_name().as_ref() {
+                "row" => {
+                    cur_row = attr_value(&e, "r")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(cur_row + 1);
+                    next_col = 1;
+                }
                 "c" => {
                     in_cell = true;
                     cell_ref = attr_value(&e, "r").unwrap_or_default().to_ascii_uppercase();
+                    if cell_ref.is_empty() && cur_row > 0 {
+                        cell_ref = format!("{}{cur_row}", col_to_letters(next_col));
+                    }
+                    if let Some((_, col)) = parse_cell_ref(&cell_ref) {
+                        next_col = col + 1;
+                    } else {
+                        next_col += 1;
+                    }
                     cell_type = attr_value(&e, "t").unwrap_or_default();
                     cell_style = attr_value(&e, "s").and_then(|s| s.parse::<usize>().ok());
                     v_buf.clear();
@@ -588,17 +630,32 @@ fn parse_worksheet(
                     has_formula = true;
                 }
                 "is" if in_cell => in_is = true,
-                "t" if in_is => in_t = true,
+                "rPh" if in_is => in_rph = true,
+                "t" if in_is && !in_rph => in_t = true,
                 _ => {}
             },
             Event::Empty(e) => match e.local_name().as_ref() {
+                "row" => {
+                    cur_row = attr_value(&e, "r")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(cur_row + 1);
+                    next_col = 1;
+                }
                 "c" => {
                     // Self-closing empty cell (styling only)
-                    if let Some(r) = attr_value(&e, "r")
-                        && let Some((row, col)) = parse_cell_ref(&r)
-                    {
+                    let r = attr_value(&e, "r").unwrap_or_else(|| {
+                        if cur_row > 0 {
+                            format!("{}{cur_row}", col_to_letters(next_col))
+                        } else {
+                            String::new()
+                        }
+                    });
+                    if let Some((row, col)) = parse_cell_ref(&r) {
                         max_row = max_row.max(row);
                         max_col = max_col.max(col);
+                        next_col = col + 1;
+                    } else {
+                        next_col += 1;
                     }
                 }
                 "f" if in_cell => {
@@ -641,6 +698,7 @@ fn parse_worksheet(
                 "v" => in_v = false,
                 "f" => in_f = false,
                 "t" => in_t = false,
+                "rPh" => in_rph = false,
                 "is" => in_is = false,
                 "c" if in_cell => {
                     in_cell = false;
@@ -841,6 +899,8 @@ mod tests {
         custom.insert(166, "yyyy-mm-dd hh:mm".to_string());
         custom.insert(167, "[h]:mm:ss".to_string());
         assert_eq!(classify_num_fmt(14, &custom), Some(NumFmtKind::Date));
+        assert_eq!(classify_num_fmt(27, &custom), Some(NumFmtKind::Date));
+        assert_eq!(classify_num_fmt(55, &custom), Some(NumFmtKind::Date));
         assert_eq!(classify_num_fmt(20, &custom), Some(NumFmtKind::Time));
         assert_eq!(classify_num_fmt(46, &custom), Some(NumFmtKind::Duration));
         assert_eq!(classify_num_fmt(22, &custom), Some(NumFmtKind::DateTime));
@@ -957,6 +1017,24 @@ mod tests {
             summary.cell(1, 2).unwrap().formula.as_deref(),
             Some("COUNTA(Users!A1:A1)")
         );
+    }
+
+    #[test]
+    fn infers_missing_cell_refs_and_skips_inline_rph() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c t="inlineStr"><is><t>漢字</t><rPh sb="0" eb="2"><t>かんじ</t></rPh></is></c>
+      <c><v>42</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#;
+        let sheet = parse_worksheet("Data", xml, &[], &HashMap::new(), false).unwrap();
+        assert_eq!(sheet.cell(1, 1).unwrap().reference, "A1");
+        assert_eq!(sheet.cell(1, 1).unwrap().value, "漢字");
+        assert_eq!(sheet.cell(1, 2).unwrap().reference, "B1");
+        assert_eq!(sheet.cell(1, 2).unwrap().value, "42");
     }
 
     #[test]

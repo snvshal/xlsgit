@@ -1,5 +1,5 @@
 use crate::xlsx::{Sheet, Workbook};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,40 +14,92 @@ pub struct CellChange {
     pub new_formula: Option<String>,
 }
 
-/// Renders an entire workbook (all sheets) as deterministic line-per-cell text
-/// suitable for Git's `diff.xlsx.textconv`. Every line includes `Sheet!Cell` so
-/// Git diff hunks remain unambiguous even thousands of rows below the header.
-pub fn format_textconv(wb: &Workbook) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowChangeKind {
+    Added,
+    Removed,
+    Modified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowCellDiff {
+    pub col: u32,
+    pub old_value: String,
+    pub new_value: String,
+    pub old_formula: Option<String>,
+    pub new_formula: Option<String>,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowChange {
+    pub sheet: String,
+    pub row: u32,
+    pub kind: RowChangeKind,
+    pub cells: Vec<RowCellDiff>,
+}
+
+impl RowChange {
+    pub fn cell(&self, col: u32) -> Option<&RowCellDiff> {
+        // O(1) fast path for dense rows (cols 1..=last_col), O(log C) fallback otherwise.
+        if let Some(idx) = col.checked_sub(1).map(|i| i as usize)
+            && let Some(c) = self.cells.get(idx)
+            && c.col == col
+        {
+            return Some(c);
+        }
+        self.cells
+            .binary_search_by_key(&col, |c| c.col)
+            .ok()
+            .map(|idx| &self.cells[idx])
+    }
+}
+
+/// Renders an entire workbook (all sheets) as deterministic text for Git's `diff.xlsx.textconv`.
+/// By default outputs one row per line (`Sheet!R2: col1 | col2 | ...`) so `git diff` displays
+/// previous-row / new-row diffs. With `cells_mode = true`, outputs one cell per line.
+pub fn format_textconv(wb: &Workbook, cells_mode: bool) -> String {
     let mut out = String::new();
     for sheet in &wb.sheets {
         let prefix = format_sheet_prefix(&sheet.name);
         let _ = writeln!(out, "=== Sheet: {} ===", sheet.name);
-        for cell in sheet.cells.values() {
-            match &cell.formula {
-                Some(f) if !f.is_empty() => {
-                    let _ = writeln!(
-                        out,
-                        "{prefix}!{}: {} [={}]",
-                        cell.reference, cell.value, f
-                    );
+        if cells_mode {
+            for cell in sheet.cells.values() {
+                let f_sfx = format_formula_suffix(&cell.formula);
+                let _ = writeln!(out, "{prefix}!{}: {}{f_sfx}", cell.reference, cell.value);
+            }
+        } else {
+            // `sheet.cells` is a BTreeMap sorted by (row, col), so build each row in one O(N) pass.
+            let mut cur_row: Option<u32> = None;
+            let mut cols: Vec<String> = Vec::new();
+            for (&(row, col), cell) in &sheet.cells {
+                if cur_row != Some(row) {
+                    if let Some(prev_row) = cur_row {
+                        let _ = writeln!(out, "{prefix}!R{prev_row}: {}", cols.join(" | "));
+                        cols.clear();
+                    }
+                    cur_row = Some(row);
                 }
-                Some(_) => {
-                    let _ = writeln!(
-                        out,
-                        "{prefix}!{}: {} [=<shared formula>]",
-                        cell.reference, cell.value
-                    );
+                while cols.len() + 1 < col as usize {
+                    cols.push(String::new());
                 }
-                None => {
-                    let _ = writeln!(out, "{prefix}!{}: {}", cell.reference, cell.value);
-                }
+                let f_sfx = format_formula_suffix(&cell.formula);
+                cols.push(format!("{}{f_sfx}", cell.value));
+            }
+            if let Some(last_row) = cur_row {
+                let _ = writeln!(out, "{prefix}!R{last_row}: {}", cols.join(" | "));
             }
         }
+    }
+    // Always include the workbook hash so non-cell edits (styles, macros, charts, comments)
+    // still surface in `git diff` instead of silently showing empty output.
+    if !wb.hash.is_empty() {
+        let _ = writeln!(out, "# sha256: {}", wb.hash);
     }
     out
 }
 
-fn format_sheet_prefix(name: &str) -> String {
+pub fn format_sheet_prefix(name: &str) -> String {
     if name.contains(' ') || name.contains('!') || name.contains('\'') {
         format!("'{}'", name.replace('\'', "''"))
     } else {
@@ -57,9 +109,30 @@ fn format_sheet_prefix(name: &str) -> String {
 
 /// Computes cell-level differences across every sheet between two workbooks.
 pub fn diff_workbooks(old_wb: &Workbook, new_wb: &Workbook) -> Vec<CellChange> {
+    let mut changes = Vec::new();
+    for name in collect_sheet_names(old_wb, new_wb) {
+        let old_sheet = old_wb.sheets.iter().find(|s| s.name == name);
+        let new_sheet = new_wb.sheets.iter().find(|s| s.name == name);
+        changes.extend(diff_sheets(&name, old_sheet, new_sheet));
+    }
+    changes
+}
+
+/// Computes row-grouped differences across every sheet, keeping full row context so UIs
+/// can render previous-row (`-`) and new-row (`+`) diffs with changed cells highlighted.
+pub fn diff_workbook_rows(old_wb: &Workbook, new_wb: &Workbook) -> Vec<RowChange> {
+    let mut out = Vec::new();
+    for name in collect_sheet_names(old_wb, new_wb) {
+        let old_sheet = old_wb.sheets.iter().find(|s| s.name == name);
+        let new_sheet = new_wb.sheets.iter().find(|s| s.name == name);
+        out.extend(diff_sheet_rows(&name, old_sheet, new_sheet));
+    }
+    out
+}
+
+fn collect_sheet_names(old_wb: &Workbook, new_wb: &Workbook) -> Vec<String> {
     let mut sheet_names = Vec::new();
     let mut seen = BTreeSet::new();
-
     for s in &old_wb.sheets {
         if seen.insert(s.name.clone()) {
             sheet_names.push(s.name.clone());
@@ -70,15 +143,7 @@ pub fn diff_workbooks(old_wb: &Workbook, new_wb: &Workbook) -> Vec<CellChange> {
             sheet_names.push(s.name.clone());
         }
     }
-
-    let mut changes = Vec::new();
-    for name in sheet_names {
-        let old_sheet = old_wb.sheets.iter().find(|s| s.name == name);
-        let new_sheet = new_wb.sheets.iter().find(|s| s.name == name);
-        changes.extend(diff_sheets(&name, old_sheet, new_sheet));
-    }
-
-    changes
+    sheet_names
 }
 
 fn diff_sheets(
@@ -125,7 +190,97 @@ fn diff_sheets(
     out
 }
 
-pub fn format_diff_report(changes: &[CellChange], use_color: bool) -> String {
+fn diff_sheet_rows(
+    name: &str,
+    old_sheet: Option<&Sheet>,
+    new_sheet: Option<&Sheet>,
+) -> Vec<RowChange> {
+    let changed_rows: BTreeSet<u32> = diff_sheets(name, old_sheet, new_sheet)
+        .into_iter()
+        .map(|c| c.row)
+        .collect();
+
+    // Single O(N) pass per sheet to gather (has_old, has_new, last_col) for every row.
+    let mut row_meta: HashMap<u32, (bool, bool, u32)> = HashMap::new();
+    if let Some(s) = old_sheet {
+        for &(r, c) in s.cells.keys() {
+            let entry = row_meta.entry(r).or_insert((false, false, 0));
+            entry.0 = true;
+            entry.2 = entry.2.max(c);
+        }
+    }
+    if let Some(s) = new_sheet {
+        for &(r, c) in s.cells.keys() {
+            let entry = row_meta.entry(r).or_insert((false, false, 0));
+            entry.1 = true;
+            entry.2 = entry.2.max(c);
+        }
+    }
+
+    let mut out = Vec::new();
+    for row in changed_rows {
+        let (has_old, has_new, last_col) = row_meta.get(&row).copied().unwrap_or((false, false, 0));
+
+        let kind = match (has_old, has_new) {
+            (false, true) => RowChangeKind::Added,
+            (true, false) => RowChangeKind::Removed,
+            _ => RowChangeKind::Modified,
+        };
+
+        let mut cells = Vec::with_capacity(last_col as usize);
+        for col in 1..=last_col {
+            let old_cell = old_sheet.and_then(|s| s.cell(row, col));
+            let new_cell = new_sheet.and_then(|s| s.cell(row, col));
+            let old_val = old_cell.map(|c| c.value.as_str()).unwrap_or("");
+            let new_val = new_cell.map(|c| c.value.as_str()).unwrap_or("");
+            let old_f = old_cell.and_then(|c| c.formula.clone());
+            let new_f = new_cell.and_then(|c| c.formula.clone());
+            let changed = old_val != new_val || old_f != new_f;
+
+            cells.push(RowCellDiff {
+                col,
+                old_value: old_val.to_string(),
+                new_value: new_val.to_string(),
+                old_formula: old_f,
+                new_formula: new_f,
+                changed,
+            });
+        }
+
+        out.push(RowChange {
+            sheet: name.to_string(),
+            row,
+            kind,
+            cells,
+        });
+    }
+
+    out
+}
+
+pub fn format_diff_report(
+    old_wb: &Workbook,
+    new_wb: &Workbook,
+    cells_mode: bool,
+    use_color: bool,
+) -> String {
+    let bytes_differ = !old_wb.hash.is_empty() && !new_wb.hash.is_empty() && old_wb.hash != new_wb.hash;
+    if cells_mode {
+        let changes = diff_workbooks(old_wb, new_wb);
+        if changes.is_empty() && bytes_differ {
+            return "No cell value/formula changes (workbook bytes/styles/macros differ).\n".to_string();
+        }
+        return format_cell_diff_report(&changes, use_color);
+    }
+
+    let rows = diff_workbook_rows(old_wb, new_wb);
+    if rows.is_empty() && bytes_differ {
+        return "No cell value/formula changes (workbook bytes/styles/macros differ).\n".to_string();
+    }
+    format_row_diff_report(&rows, use_color)
+}
+
+fn format_cell_diff_report(changes: &[CellChange], use_color: bool) -> String {
     if changes.is_empty() {
         return "No cell changes.\n".to_string();
     }
@@ -157,10 +312,246 @@ pub fn format_diff_report(changes: &[CellChange], use_color: bool) -> String {
     out
 }
 
+fn format_row_diff_report(rows: &[RowChange], use_color: bool) -> String {
+    if rows.is_empty() {
+        return "No cell changes.\n".to_string();
+    }
+
+    let (red, bold_red, green, bold_green, dim, cyan, reset) = if use_color {
+        (
+            "\x1b[31m",
+            "\x1b[1;31m",
+            "\x1b[32m",
+            "\x1b[1;32m",
+            "\x1b[2m",
+            "\x1b[36m",
+            "\x1b[0m",
+        )
+    } else {
+        ("", "", "", "", "", "", "")
+    };
+
+    let mut out = String::new();
+    let mut idx = 0;
+    while idx < rows.len() {
+        let sheet_name = &rows[idx].sheet;
+        let end = rows[idx..]
+            .iter()
+            .position(|r| r.sheet != *sheet_name)
+            .map(|rel| idx + rel)
+            .unwrap_or(rows.len());
+        let sheet_rows = &rows[idx..end];
+        idx = end;
+
+        let max_row = sheet_rows.iter().map(|r| r.row).max().unwrap_or(1);
+        let row_w = max_row.to_string().len().max(2);
+
+        let _ = writeln!(out, "{cyan}=== Sheet: {sheet_name} ==={reset}");
+        for rc in sheet_rows {
+            if matches!(rc.kind, RowChangeKind::Removed | RowChangeKind::Modified) {
+                let mut line = String::new();
+                let _ = write!(line, "{red}- {:>row_w$} │{reset} ", rc.row);
+                for (c_i, cell) in rc.cells.iter().enumerate() {
+                    if c_i > 0 {
+                        let _ = write!(line, "{dim} │ {reset}");
+                    }
+                    let txt = format!("{}{}", cell.old_value, format_formula_suffix(&cell.old_formula));
+                    if cell.changed {
+                        let _ = write!(line, "{bold_red}{txt}{reset}");
+                    } else {
+                        let _ = write!(line, "{dim}{txt}{reset}");
+                    }
+                }
+                let _ = writeln!(out, "{line}");
+            }
+            if matches!(rc.kind, RowChangeKind::Added | RowChangeKind::Modified) {
+                let mut line = String::new();
+                let _ = write!(line, "{green}+ {:>row_w$} │{reset} ", rc.row);
+                for (c_i, cell) in rc.cells.iter().enumerate() {
+                    if c_i > 0 {
+                        let _ = write!(line, "{dim} │ {reset}");
+                    }
+                    let txt = format!("{}{}", cell.new_value, format_formula_suffix(&cell.new_formula));
+                    if cell.changed {
+                        let _ = write!(line, "{bold_green}{txt}{reset}");
+                    } else {
+                        let _ = write!(line, "{dim}{txt}{reset}");
+                    }
+                }
+                let _ = writeln!(out, "{line}");
+            }
+        }
+    }
+    out
+}
+
 fn format_formula_suffix(formula: &Option<String>) -> String {
     match formula {
         Some(f) if !f.is_empty() => format!(" [={f}]"),
         Some(_) => " [=<shared formula>]".to_string(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xlsx::Cell;
+    use std::collections::BTreeMap;
+
+    type RawCell<'a> = (u32, u32, &'a str, &'a str, Option<&'a str>);
+
+    fn make_wb(sheets: Vec<(&str, Vec<RawCell<'_>>)>) -> Workbook {
+        let parsed = sheets
+            .into_iter()
+            .map(|(name, raw)| {
+                let mut cells = BTreeMap::new();
+                let mut max_row = 0;
+                let mut max_col = 0;
+                for (row, col, reference, value, formula) in raw {
+                    max_row = max_row.max(row);
+                    max_col = max_col.max(col);
+                    cells.insert(
+                        (row, col),
+                        Cell {
+                            col,
+                            row,
+                            reference: reference.to_string(),
+                            value: value.to_string(),
+                            formula: formula.map(str::to_string),
+                        },
+                    );
+                }
+                Sheet {
+                    name: name.to_string(),
+                    cells,
+                    max_row,
+                    max_col,
+                }
+            })
+            .collect();
+        Workbook {
+            sheets: parsed,
+            hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn textconv_row_and_cell_modes() {
+        let wb = make_wb(vec![(
+            "Users",
+            vec![
+                (1, 1, "A1", "ID", None),
+                (1, 2, "B1", "Name", None),
+                (2, 1, "A2", "1", None),
+                (2, 2, "B2", "Alice", None),
+            ],
+        )]);
+
+        let row_out = format_textconv(&wb, false);
+        assert!(row_out.contains("Users!R1: ID | Name"));
+        assert!(row_out.contains("Users!R2: 1 | Alice"));
+
+        let cell_out = format_textconv(&wb, true);
+        assert!(cell_out.contains("Users!A1: ID"));
+        assert!(cell_out.contains("Users!B2: Alice"));
+    }
+
+    #[test]
+    fn row_diff_groups_modified_added_and_removed_rows() {
+        let old_wb = make_wb(vec![(
+            "Users",
+            vec![
+                (1, 1, "A1", "ID", None),
+                (1, 2, "B1", "Age", None),
+                (2, 1, "A2", "1", None),
+                (2, 2, "B2", "28", None),
+                (3, 1, "A3", "2", None),
+                (3, 2, "B3", "40", None),
+            ],
+        )]);
+        let new_wb = make_wb(vec![(
+            "Users",
+            vec![
+                (1, 1, "A1", "ID", None),
+                (1, 2, "B1", "Age", None),
+                (2, 1, "A2", "1", None),
+                (2, 2, "B2", "29", None),
+                (4, 1, "A4", "3", None),
+                (4, 2, "B4", "22", None),
+            ],
+        )]);
+
+        let rows = diff_workbook_rows(&old_wb, &new_wb);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].row, 2);
+        assert_eq!(rows[0].kind, RowChangeKind::Modified);
+        assert!(!rows[0].cells[0].changed);
+        assert!(rows[0].cells[1].changed);
+        assert_eq!(rows[1].row, 3);
+        assert_eq!(rows[1].kind, RowChangeKind::Removed);
+        assert_eq!(rows[2].row, 4);
+        assert_eq!(rows[2].kind, RowChangeKind::Added);
+
+        let report = format_diff_report(&old_wb, &new_wb, false, false);
+        assert!(report.contains("-  2 │ 1 │ 28"));
+        assert!(report.contains("+  2 │ 1 │ 29"));
+        assert!(report.contains("-  3 │ 2 │ 40"));
+        assert!(report.contains("+  4 │ 3 │ 22"));
+    }
+
+    #[test]
+    fn quotes_special_sheet_names_in_textconv() {
+        let wb = make_wb(vec![
+            ("Q4 Sales", vec![(1, 1, "A1", "Rev", None)]),
+            ("Bob's!Tab", vec![(1, 1, "A1", "Ok", None)]),
+        ]);
+
+        let row_out = format_textconv(&wb, false);
+        assert!(row_out.contains("'Q4 Sales'!R1: Rev"));
+        assert!(row_out.contains("'Bob''s!Tab'!R1: Ok"));
+
+        let cell_out = format_textconv(&wb, true);
+        assert!(cell_out.contains("'Q4 Sales'!A1: Rev"));
+        assert!(cell_out.contains("'Bob''s!Tab'!A1: Ok"));
+    }
+
+    #[test]
+    fn detects_added_removed_sheets_and_formula_only_changes() {
+        let old_wb = make_wb(vec![
+            ("Keep", vec![(1, 1, "A1", "10", Some("SUM(B1:B2)"))]),
+            ("OldTab", vec![(1, 1, "A1", "bye", None)]),
+        ]);
+        let new_wb = make_wb(vec![
+            ("Keep", vec![(1, 1, "A1", "10", Some("SUM(B1:B3)"))]),
+            ("NewTab", vec![(1, 1, "A1", "hi", None)]),
+        ]);
+
+        let rows = diff_workbook_rows(&old_wb, &new_wb);
+        assert_eq!(rows.len(), 3);
+
+        assert_eq!(rows[0].sheet, "Keep");
+        assert_eq!(rows[0].kind, RowChangeKind::Modified);
+        assert!(rows[0].cells[0].changed);
+        assert_eq!(rows[0].cells[0].old_formula.as_deref(), Some("SUM(B1:B2)"));
+        assert_eq!(rows[0].cells[0].new_formula.as_deref(), Some("SUM(B1:B3)"));
+
+        assert_eq!(rows[1].sheet, "OldTab");
+        assert_eq!(rows[1].kind, RowChangeKind::Removed);
+
+        assert_eq!(rows[2].sheet, "NewTab");
+        assert_eq!(rows[2].kind, RowChangeKind::Added);
+    }
+
+    #[test]
+    fn textconv_emits_hash_and_diff_reports_non_cell_changes() {
+        let mut old_wb = make_wb(vec![("S1", vec![(1, 1, "A1", "same", None)])]);
+        old_wb.hash = "aaaa".to_string();
+        let mut new_wb = make_wb(vec![("S1", vec![(1, 1, "A1", "same", None)])]);
+        new_wb.hash = "bbbb".to_string();
+
+        assert!(format_textconv(&old_wb, false).contains("# sha256: aaaa"));
+        assert!(format_textconv(&new_wb, true).contains("# sha256: bbbb"));
+        assert!(format_diff_report(&old_wb, &new_wb, false, false).contains("bytes/styles/macros differ"));
     }
 }

@@ -27,17 +27,23 @@ enum Commands {
         #[arg(long)]
         global: bool,
     },
-    /// Convert an .xlsx/.xlsm workbook (all sheets) to line-per-cell text for Git textconv
+    /// Convert an .xlsx/.xlsm workbook (all sheets) to text for Git textconv
     Textconv {
         /// Path to the Excel file
         path: PathBuf,
+        /// Output one cell per line instead of one row per line
+        #[arg(long)]
+        cells: bool,
     },
-    /// Show cell-level differences across all sheets between two Excel files
+    /// Show differences across all sheets between two Excel files
     Diff {
         /// Original (old) workbook
         old: PathBuf,
         /// Updated (new) workbook
         new: PathBuf,
+        /// Output one cell per line instead of paired previous/new rows
+        #[arg(long)]
+        cells: bool,
         /// Disable ANSI colors in output
         #[arg(long)]
         no_color: bool,
@@ -66,16 +72,25 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::Init { global } => git_setup::init_git(global)?,
-        Commands::Textconv { path } => {
+        Commands::Textconv { path, cells } => {
             let wb = xlsx::load_workbook(&path)?;
-            print!("{}", diff::format_textconv(&wb));
+            print!("{}", diff::format_textconv(&wb, cells));
         }
-        Commands::Diff { old, new, no_color } => {
+        Commands::Diff {
+            old,
+            new,
+            cells,
+            no_color,
+        } => {
             let old_wb = xlsx::load_workbook(&old)?;
             let new_wb = xlsx::load_workbook(&new)?;
-            let changes = diff::diff_workbooks(&old_wb, &new_wb);
+            let has_cell_changes = !diff::diff_workbooks(&old_wb, &new_wb).is_empty();
+            let has_byte_changes = old_wb.hash != new_wb.hash;
             let use_color = !no_color && std::io::stdout().is_terminal();
-            print!("{}", diff::format_diff_report(&changes, use_color));
+            print!("{}", diff::format_diff_report(&old_wb, &new_wb, cells, use_color));
+            if has_cell_changes || has_byte_changes {
+                std::process::exit(1);
+            }
         }
         Commands::Watch {
             path,

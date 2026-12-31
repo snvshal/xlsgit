@@ -16,9 +16,9 @@ curl -fsSL https://raw.githubusercontent.com/snvshal/xlsgit/main/install.sh | sh
 
 ### From source (requires Rust)
 ```bash
-cargo install --git https://github.com/snvshal/xlsgit
+cargo install --git https://github.com/snvshal/xlsgit --locked
 # or locally:
-cargo install --path .
+cargo install --path . --locked
 ```
 
 ## Quick Start
@@ -30,18 +30,20 @@ xlsgit init
 # Or configure globally so it works in EVERY Git repo automatically
 xlsgit init --global
 
-# Normal Git commands now show real cell-by-cell diffs across every sheet (Sheet!Cell)
+# Normal Git commands now show previous-row / new-row diffs across every sheet
 git diff
 git log -p
 
-# Compare two Excel files directly (even without Git)
+# Compare two Excel files directly (row-paired by default, or --cells for cell-per-line)
 xlsgit diff old.xlsx new.xlsx
+xlsgit diff old.xlsx new.xlsx --cells
 
 # Watch an Excel workbook live in the terminal with change highlights
 xlsgit watch random_users.xlsx
 ```
 
 ## Watch Mode Controls
+- **Mouse**: left-click any cell to select it, left-click a sheet tab to switch, scroll wheel over the grid or open Diff/Logs drawer *(hold `Shift` to drag-select terminal text)*
 - **Arrow keys**: move cursor & scroll (`Ctrl+Arrows`: fast scroll — 10 rows / 3 cols; `j`/`k` also scroll vertically)
 - **`PgUp` / `PgDn`**: jump 10 rows (scrolls open Diff/Logs drawer by 5 lines)
 - **`Home` / `End`**: jump to the top or bottom of the spreadsheet
@@ -51,8 +53,8 @@ xlsgit watch random_users.xlsx
 - **`w` / `s`** (or **`Shift+↑` / `Shift+↓`**): scroll the open Diff or Logs box
 - **`c`**: copy selected cell ID (e.g., `C3`) to clipboard
 - **`t`**: copy selected cell text/value to clipboard
-- **`q` / `Ctrl+C`** (or **`Esc`**): quit (closes open drawer first)
-- **`--once`**: print a single plain-text snapshot and exit
+- **`q` / `Ctrl+C`**: quit immediately (`Esc` closes an open Diff/Logs drawer first, then quits)
+- **Watch CLI flags**: `--sheet <name-or-index>`, `--interval-ms <ms>` (default `350`), `--highlight-secs <s>` (default `4`), `--once` (print one snapshot and exit)
 
 ## Publishing a Release
 

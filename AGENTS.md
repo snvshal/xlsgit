@@ -28,7 +28,7 @@ Guide for coding agents working in `xlsgit` (`https://github.com/snvshal/xlsgit`
    - Carry fractional-second rounding (`total_secs == 86_400`) into `days` before formatting the calendar date so midnight rollover advances the date.
    - Classify `Date`, `Time`, and `DateTime` separately (preserving elapsed bracketed time tokens like `[h]`, `[m]`, `[s]`). Time-only cells accept `serial >= 0.0` even in the 1900 system (`0.5` → `12:00:00`).
    - `quick-xml` 0.43 returns `&str` (not `&[u8]`) from `local_name()`, `attr.value`, and text events. `zip` 9.x `file_names()` yields `Result<Cow<'_, str>, ZipError>`.
-3. **Diff output (`src/diff.rs`):** Keep `Sheet!Cell` (quoting sheet names with spaces/`!`/`'`) on every `textconv` line so Git diff hunks stay unambiguous far below `=== Sheet: ... ===`.
+3. **Diff output (`src/diff.rs`):** `format_textconv` defaults to one row per line (`Sheet!R<n>: col1 | col2 | ...`) so `git diff` renders previous-row / new-row diffs; `--cells` switches to cell-per-line (`Sheet!Cell: value [=formula]`). Quote sheet names with spaces/`!`/`'`. `xlsgit watch` (`d` drawer) uses `diff_workbook_rows` aligned directly to the grid's `visible_cols`.
 4. **Watch TUI (`src/watch.rs`):**
    - Keep `copy_to_clipboard` tail expressions idiomatic (no needless `return`) across all three `#[cfg]` blocks (`windows`, `macos`, `unix`).
    - Keep `README.md` controls in sync with `handle_key` (`l` toggles Logs, `d` toggles Git Diff, `w`/`s` + `Shift+↑`/`↓` + `PgUp`/`PgDn` scroll the open drawer, `Home`/`End` jump the spreadsheet, `c`/`t` copy cell ID/text).
