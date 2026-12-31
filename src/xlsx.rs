@@ -569,6 +569,7 @@ fn parse_cell_styles(
     let mut fills: Vec<Option<(u8, u8, u8)>> = Vec::new();
     let mut xf_styles: HashMap<usize, CellStyle> = HashMap::new();
 
+    let mut in_num_fmts = false;
     let mut in_fills = false;
     let mut in_fill = false;
     let mut in_pattern_fill = false;
@@ -581,6 +582,7 @@ fn parse_cell_styles(
     loop {
         match reader.read_event()? {
             Event::Start(e) => match e.local_name().as_ref() {
+                "numFmts" => in_num_fmts = true,
                 "fills" => in_fills = true,
                 "fill" if in_fills => {
                     in_fill = true;
@@ -607,7 +609,7 @@ fn parse_cell_styles(
                     }
                     xf_index += 1;
                 }
-                "numFmt" => record_num_fmt(&e, &mut custom_fmts),
+                "numFmt" if in_num_fmts => record_num_fmt(&e, &mut custom_fmts),
                 _ => {}
             },
             Event::Empty(e) => match e.local_name().as_ref() {
@@ -627,7 +629,7 @@ fn parse_cell_styles(
                     }
                     xf_index += 1;
                 }
-                "numFmt" => record_num_fmt(&e, &mut custom_fmts),
+                "numFmt" if in_num_fmts => record_num_fmt(&e, &mut custom_fmts),
                 _ => {}
             },
             Event::End(e) => match e.local_name().as_ref() {
@@ -638,6 +640,7 @@ fn parse_cell_styles(
                     let color = if cur_fill_solid { cur_fill_rgb } else { None };
                     fills.push(color);
                 }
+                "numFmts" => in_num_fmts = false,
                 "fills" => in_fills = false,
                 "cellXfs" => in_cell_xfs = false,
                 _ => {}
@@ -1152,7 +1155,7 @@ fn parse_worksheet(
                         }
 
                         let formula = if has_formula && !f_buf.trim().is_empty() {
-                            Some(f_buf.trim().to_string())
+                            Some(sanitize_single_line(f_buf.trim()))
                         } else if has_formula {
                             Some(String::new())
                         } else {
@@ -1641,6 +1644,36 @@ mod tests {
         assert_eq!(apply_tint((68, 114, 196), 1.0), (255, 255, 255));
         assert_eq!(apply_tint((68, 114, 196), -1.0), (0, 0, 0));
         assert_eq!(apply_tint((128, 128, 128), 0.5), (192, 192, 192));
+    }
+
+    #[test]
+    fn sanitizes_multiline_formulas_and_ignores_dxf_num_fmts() {
+        let styles_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="1">
+    <numFmt numFmtId="164" formatCode="0.00"/>
+  </numFmts>
+  <dxfs count="1">
+    <dxf>
+      <numFmt numFmtId="164" formatCode="yyyy-mm-dd"/>
+    </dxf>
+  </dxfs>
+  <cellXfs count="1">
+    <xf numFmtId="164"/>
+  </cellXfs>
+</styleSheet>"#;
+        let styles = parse_cell_styles(styles_xml, &[None; 12]).unwrap();
+        // `<dxf><numFmt>` must not overwrite the `<numFmts>` entry (164 stays numeric, not date).
+        assert!(!styles.contains_key(&0));
+
+        let sheet_xml = "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<sheetData><row r=\"1\"><c r=\"A1\"><f>LET(\n\tx, 1,\n\tx + 2\n)</f><v>3</v></c></row></sheetData>\
+</worksheet>";
+        let sheet = parse_worksheet("Data", sheet_xml, &[], &styles, false).unwrap();
+        assert_eq!(
+            sheet.cell(1, 1).unwrap().formula.as_deref(),
+            Some("LET(  x, 1,  x + 2 )")
+        );
     }
 
     #[test]

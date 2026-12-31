@@ -606,10 +606,12 @@ fn copy_to_clipboard(text: &str) -> Result<()> {
                 .stderr(Stdio::null())
                 .spawn()
             {
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(text.as_bytes())?;
-                }
-                if child.wait()?.success() {
+                let wrote = child
+                    .stdin
+                    .take()
+                    .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+                let ok = child.wait().is_ok_and(|status| status.success());
+                if wrote && ok {
                     return Ok(());
                 }
             }
@@ -641,6 +643,13 @@ fn poll_for_updates(path: &Path, state: &mut AppState) {
     state.last_len = len;
 
     if new_wb.hash == state.workbook.hash {
+        return;
+    }
+
+    if new_wb.sheets.is_empty() {
+        let ts = Local::now().format("%H:%M:%S").to_string();
+        state.last_updated = ts.clone();
+        state.status_msg = format!("File saved with no readable sheets at {ts}");
         return;
     }
 
@@ -741,6 +750,19 @@ fn refresh_git_diff(state: &mut AppState) {
     });
 }
 
+fn relative_git_path(root_str: &str, file_str: &str, fallback_name: &str) -> String {
+    if file_str.len() > root_str.len()
+        && file_str.is_char_boundary(root_str.len())
+        && file_str[..root_str.len()].eq_ignore_ascii_case(root_str)
+    {
+        let rest = &file_str[root_str.len()..];
+        if rest.starts_with('/') {
+            return rest.trim_start_matches('/').to_string();
+        }
+    }
+    fallback_name.to_string()
+}
+
 fn compute_git_diff(
     file_path: &Path,
     file_name: &str,
@@ -776,13 +798,7 @@ fn compute_git_diff(
     let root_str = strip_windows_verbatim(&root_canon).trim_end_matches('/').to_string();
     let file_str = strip_windows_verbatim(&abs_path);
 
-    let rel_path = if file_str.len() > root_str.len()
-        && file_str[..root_str.len()].eq_ignore_ascii_case(&root_str)
-    {
-        file_str[root_str.len()..].trim_start_matches('/').to_string()
-    } else {
-        file_name.to_string()
-    };
+    let rel_path = relative_git_path(&root_str, &file_str, file_name);
 
     // Prefer committed HEAD; fall back to staged index if repo has no commits yet.
     let mut source = "HEAD";
@@ -1953,5 +1969,28 @@ mod tests {
 
         assert_eq!(lines[0].spans.last().unwrap().style.fg, Some(Color::Red));
         assert_eq!(lines[1].spans.last().unwrap().style.fg, Some(Color::Green));
+    }
+
+    #[test]
+    fn relative_git_path_handles_boundaries_and_utf8() {
+        assert_eq!(
+            relative_git_path("C:/repo", "C:/repo/sub/book.xlsx", "book.xlsx"),
+            "sub/book.xlsx"
+        );
+        // Case-insensitive root match
+        assert_eq!(
+            relative_git_path("c:/repo", "C:/Repo/sub/book.xlsx", "book.xlsx"),
+            "sub/book.xlsx"
+        );
+        // Sibling directory sharing prefix must not strip
+        assert_eq!(
+            relative_git_path("C:/repo", "C:/repo-other/book.xlsx", "book.xlsx"),
+            "book.xlsx"
+        );
+        // Multi-byte UTF-8 char straddling root_str.len() must not panic
+        assert_eq!(
+            relative_git_path("C:/a/b", "C:/a/β.xlsx", "β.xlsx"),
+            "β.xlsx"
+        );
     }
 }
