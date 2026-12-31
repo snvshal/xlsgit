@@ -62,10 +62,10 @@ xlsgit watch random_users.xlsx
 - **`q` / `Ctrl+C`**: quit immediately (`Esc` closes an open Diff/Logs drawer first, then quits)
 - **Watch CLI flags**: `--sheet <name-or-index>`, `--interval-ms <ms>` (default `350`), `--highlight-secs <s>` (default `4`), `--once` (print one snapshot and exit)
 
-## Publishing a Release
+## Guides
 
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
-GitHub Actions automatically tests on Windows, macOS, and Linux, builds release archives for all 4 targets, generates `SHA256SUMS.txt`, and publishes them with `install.sh` and `install.ps1`.
+See [doc/skills.md](doc/skills.md) for safe Excel editing workflows (Excel COM, `openpyxl`, and PowerShell ZIP/XML) with `xlsgit`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

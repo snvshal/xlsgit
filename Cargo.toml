@@ -1,6 +1,6 @@
 [package]
 name = "xlsgit"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 description = "Cell-level Git diffs and live terminal watching for Excel (.xlsx/.xlsm) files"
 repository = "https://github.com/snvshal/xlsgit"
